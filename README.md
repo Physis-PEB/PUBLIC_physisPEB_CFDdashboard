@@ -30,3 +30,5 @@ Your token stays in your browser and is sent only to GitHub. Tick *Remember me* 
 cancel a token at any time in your GitHub settings (**Settings → Developer settings → Personal access tokens**).
 
 Every change made on the page is saved as a commit in the private data repository, under your GitHub name.
+
+Co-authored-by: Claude Opus 5.5
