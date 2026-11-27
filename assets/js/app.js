@@ -5,11 +5,18 @@
    through the GitHub REST API, and saves every change there as a normal commit made by that member.
    The token is kept only in the member's browser and is sent only to GitHub.
 
+   Views (the part of the address after #):
+     #/                         home: overview of all work + one card per project
+     #/project/<id>             one project: progress, activity timeline, work items, recent updates
+     #/project/<id>/<itemId>    same, opened on one work item
+
    Status rules (same as the original Google Apps Script tracker):
    - a work item's status is the status of its latest update (by date; for the same date, the one later
      in the file wins), its progress is the latest update that has a number, its next action comes from
      the latest update. A work item without updates is "To do".
-   - a project's status is derived from its work items. */
+   - a project's status is derived from its work items.
+   - "overall progress" of a project or subproject = average of its work items, where Completed and
+     Extended count as 100% and a work item without a progress value counts as 0%. */
 (function () {
   'use strict';
 
@@ -26,11 +33,12 @@
   };
   const DONE = ['Completed', 'Extended'];
   const ACTIVE = ['To do', 'In progress', 'On hold'];
-  const FEED_SIZE = 8;
+  const RECENT_SIZE = 6;
   const TOKEN_KEY = 'physis-cfd:token';
   const BY_KEY = 'physis-cfd:by';
   const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
   const SITE_PATH = 'data/site.json';
+  const BASE_TITLE = 'CFD Projects · Physis PEB';
   const projectPath = (id) => `data/projects/${id}.json`;
 
   const state = {
@@ -39,8 +47,12 @@
     files: new Map(),         // project id -> { data, sha }
     loadProblems: [], problems: [],
     projects: [], items: [], updates: [],
-    projectsById: new Map(), itemsByAnchor: new Map(), updatesByUid: new Map(),
-    busy: false, feedAll: false
+    projectsById: new Map(), updatesByUid: new Map(),
+    busy: false,
+    route: { view: 'home', projectId: '', itemId: '' },
+    expanded: new Set(),      // "<projectId>/<itemId>" of the work items whose details are open
+    itemFilter: 'all',        // all | open | done
+    recentAll: false
   };
   const $ = (id) => document.getElementById(id);
 
@@ -71,6 +83,7 @@
     const d = new Date();
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   }
+  const dayNumber = (iso) => { const [y, m, d] = iso.split('-').map(Number); return Date.UTC(y, m - 1, d) / 86400000; };
   // Escape, then turn http(s) links into clickable anchors.
   function rich(value) {
     return esc(value).replace(/https?:\/\/(?:(?!&(?:lt|gt|quot|#39);)[^\s])+/g, (url) => {
@@ -111,10 +124,11 @@
     return id;
   }
 
-  const projectAnchor = (p) => `prj--${p.id}`;
-  const subAnchor = (s) => `prj--${s.project.id}--${s.id}`;
-  const itemAnchor = (i) => `wi--${i.project.id}--${i.id}`;
-  const anchorHref = (anchor) => '#' + encodeURIComponent(anchor);
+  const itemKey = (i) => `${i.project.id}/${i.id}`;
+  const itemDomId = (i) => `item--${i.project.id}--${i.id}`;
+  const subDomId = (s) => `sub--${s.project.id}--${s.id}`;
+  const projectHref = (pid) => `#/project/${encodeURIComponent(pid)}`;
+  const itemHref = (pid, iid) => `#/project/${encodeURIComponent(pid)}/${encodeURIComponent(iid)}`;
   const githubUrl = (path) => `https://github.com/${CONFIG.dataRepository}/blob/${encodeURIComponent(CONFIG.branch)}/${path}`;
 
   const ICON_EDIT = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg>';
@@ -230,7 +244,8 @@
 
   async function loadAll() {
     const site = await readJson(SITE_PATH);
-    const ids = (() => { state.site = site; return siteProjectIds(false); })();
+    state.site = site;
+    const ids = siteProjectIds(false);
     const results = await Promise.allSettled(ids.map((id) => readJson(projectPath(id))));
     const files = new Map();
     const loadProblems = [];
@@ -250,7 +265,7 @@
   function rebuild() {
     state.problems = state.loadProblems.slice();
     state.projects = []; state.items = []; state.updates = [];
-    state.projectsById = new Map(); state.itemsByAnchor = new Map(); state.updatesByUid = new Map();
+    state.projectsById = new Map(); state.updatesByUid = new Map();
     siteProjectIds(true).forEach((id, order) => {
       const file = state.files.get(id);
       if (!file) return;
@@ -329,7 +344,6 @@
     project.items.forEach(deriveItem);
     project.status = projectStatus(project.items);
     project.lastDate = project.updates.reduce((max, u) => (u.date > max ? u.date : max), '');
-    project.items.forEach((item) => state.itemsByAnchor.set(itemAnchor(item), item));
     return project;
   }
 
@@ -348,6 +362,7 @@
     });
     item.timeline = ordered.slice().reverse();
     item.start = ordered.length ? ordered[0].date : '';
+    item.last = ordered.length ? ordered[ordered.length - 1].date : '';
     const completed = ordered.filter((u) => u.status === 'Completed');
     item.end = DONE.includes(item.status) && completed.length ? completed[completed.length - 1].date : '';
     item.people = uniqueNames([item.assignedTo, ...ordered.map((u) => u.by)]).join(', ');
@@ -360,6 +375,19 @@
     if (items.some((i) => i.status === 'In progress')) return 'In progress';
     if (items.some((i) => i.status === 'On hold')) return 'On hold';
     return 'Not started';
+  }
+
+  // Progress used for bars and averages: done = 100%, no value = 0%.
+  function itemPct(i) {
+    if (DONE.includes(i.status)) return 100;
+    return Number.isFinite(i.progress) ? Math.max(0, Math.min(100, i.progress)) : 0;
+  }
+  const hasPct = (i) => DONE.includes(i.status) || Number.isFinite(i.progress);
+  const avgPct = (items) => (items.length ? Math.round(items.reduce((sum, i) => sum + itemPct(i), 0) / items.length) : null);
+  function countStatuses(items) {
+    const counts = Object.fromEntries(ITEM_STATUSES.map((s) => [s, 0]));
+    items.forEach((i) => { counts[statusKey(i.status)] += 1; });
+    return counts;
   }
 
   /* ---------- checks before saving (same rules as tools/validate_data.py) ---------- */
@@ -475,6 +503,7 @@
   const subIdsOf = (d) => new Set(list(d.subprojects).filter(isObject).map((s) => s.id));
 
   const act = {
+    // returns the id of the new project
     async addProject(f) {
       const site = await readJson(SITE_PATH);
       const taken = new Set(list(site.data && site.data.projects));
@@ -486,6 +515,7 @@
       const data = canonProject({ id, name: f.name, objective: f.objective, lead: f.lead, team: f.team, subprojects: [], updates: [] });
       await writeJson(projectPath(id), data, '', `Add project "${f.name}" (dashboard)`);
       await saveSite((s) => { s.projects = list(s.projects).filter((x) => x !== id).concat(id); return s; }, `Show project "${f.name}" on the dashboard`);
+      return id;
     },
     editProject: (p, f) => saveProject(p.id, (d) => Object.assign(d, { name: f.name, lead: f.lead, objective: f.objective, team: f.team }), `Edit project "${f.name}" (dashboard)`),
     async deleteProject(p) {
@@ -586,39 +616,62 @@
     toastTimer = setTimeout(() => { box.hidden = true; }, kind === 'error' ? 9000 : 3500);
   }
 
-  /* ---------- rendering ---------- */
-  function captureUi() {
-    return {
-      open: new Set([...document.querySelectorAll('details[data-key][open]')].map((d) => d.dataset.key)),
-      chips: new Map([...document.querySelectorAll('.subproject')].map((s) => [s.id, new Set([...s.querySelectorAll('[data-chip][aria-pressed="true"]')].map((b) => b.dataset.chip))])),
-      filter: $('projectFilter').value
-    };
+  /* ---------- routing ---------- */
+  function parseRoute() {
+    const parts = location.hash.replace(/^#/, '').split('/').filter(Boolean);
+    let decoded = [];
+    try { decoded = parts.map(decodeURIComponent); } catch (err) { decoded = []; }
+    if (decoded[0] === 'project' && decoded[1]) return { view: 'project', projectId: decoded[1], itemId: decoded[2] || '' };
+    return { view: 'home', projectId: '', itemId: '' };
   }
-  function restoreUi(ui) {
-    document.querySelectorAll('details[data-key]').forEach((d) => { d.open = ui.open.has(d.dataset.key); });
-    document.querySelectorAll('.subproject').forEach((section) => {
-      const selected = ui.chips.get(section.id);
-      if (!selected || !selected.size) return;
-      section.querySelectorAll('[data-chip]').forEach((b) => b.setAttribute('aria-pressed', String(selected.has(b.dataset.chip))));
-      applyChips(section);
-    });
-    const select = $('projectFilter');
-    if ([...select.options].some((o) => o.value === ui.filter)) select.value = ui.filter;
-    applyProjectFilter();
+  function onRouteChange() {
+    const before = state.route;
+    render();
+    const now = state.route;
+    if (now.view === 'project' && now.itemId) focusItem(now.projectId, now.itemId);
+    // a new page starts at the top, without the smooth-scroll animation
+    else if (before.view !== now.view || before.projectId !== now.projectId) window.scrollTo({ top: 0, behavior: 'instant' });
+  }
+  function focusItem(projectId, itemId) {
+    const p = state.projectsById.get(projectId);
+    const item = p && p.itemsById.get(itemId);
+    if (!item) return;
+    state.expanded.add(itemKey(item));
+    if (!matchesFilter(item)) state.itemFilter = 'all';
+    render();
+    const row = document.getElementById(itemDomId(item));
+    if (!row) return;
+    row.scrollIntoView({ block: 'start', behavior: 'instant' });
+    row.classList.remove('highlight');
+    void row.offsetWidth; // restart the animation
+    row.classList.add('highlight');
   }
 
+  /* ---------- rendering: shared pieces ---------- */
   function render() {
-    const ui = captureUi();
+    state.route = parseRoute();
     renderProblems();
     renderHeaderMeta();
-    renderOverview();
-    renderFeed();
-    renderProjectFilter();
-    renderAddProject();
-    renderProjects();
     renderAccount();
-    restoreUi(ui);
+    const onProject = state.route.view === 'project';
+    $('homeView').hidden = onProject;
+    $('projectView').hidden = !onProject;
+    if (onProject) {
+      renderProjectPage(state.projectsById.get(state.route.projectId));
+    } else {
+      document.title = BASE_TITLE;
+      renderOverview();
+      renderProjectGrid();
+      $('projectView').innerHTML = '';
+    }
   }
+
+  function thermo(pct, label) {
+    const value = pct === null ? 0 : pct;
+    return `<div class="thermometer-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${value}" aria-label="${esc(label)}"><div class="thermometer-fill" style="width:${value}%"></div></div>`;
+  }
+  const countChips = (counts) => ITEM_STATUSES.filter((s) => counts[s])
+    .map((s) => `<span class="count-chip"><i style="background:${STATUS_COLOR[s]}"></i>${counts[s]} ${esc(s.toLowerCase())}</span>`).join('');
 
   function renderProblems() {
     if (!state.problems.length) { $('alerts').innerHTML = ''; return; }
@@ -636,9 +689,19 @@
     $('headerMeta').innerHTML = parts.join(' · ');
   }
 
+  function renderAccount() {
+    const who = state.login ? `<strong>${esc(state.login)}</strong>` : 'GitHub';
+    $('account').innerHTML = `Connected as ${who}${state.canEdit ? '' : ' (read-only)'} · <a href="${esc(githubUrl('GUIDE.md'))}" target="_blank" rel="noopener">Guide</a> · <button type="button" class="linklike" id="signOut">Sign out</button>`;
+  }
+
+  function actionButtons(kind, ref, label) {
+    if (!state.canEdit) return '';
+    return `<span class="entity-actions"><button type="button" class="icon-button edit" data-edit="${kind}" data-ref="${esc(ref)}" title="Edit ${esc(label)}" aria-label="Edit ${esc(label)}">${ICON_EDIT}</button><button type="button" class="icon-button delete" data-delete="${kind}" data-ref="${esc(ref)}" title="Delete ${esc(label)}" aria-label="Delete ${esc(label)}">${ICON_DELETE}</button></span>`;
+  }
+
+  /* ---------- rendering: home ---------- */
   function renderOverview() {
-    const counts = Object.fromEntries(ITEM_STATUSES.map((s) => [s, 0]));
-    state.items.forEach((i) => { counts[statusKey(i.status)] += 1; });
+    const counts = countStatuses(state.items);
     const total = state.items.length;
     $('statTotal').textContent = total;
     $('statDone').textContent = counts.Completed + counts.Extended;
@@ -661,34 +724,220 @@
       const pct = has ? Math.max(0, Math.min(100, item.progress)) : 0;
       const context = `Project: ${item.project.name} · Subproject: ${item.sub.name}`;
       return `<div class="active-progress-row">
-        <div class="active-work-label"><a href="${anchorHref(itemAnchor(item))}" title="${esc(item.title)}">${esc(item.title)}</a><span title="${esc(context)}">${esc(context)}</span></div>
+        <div class="active-work-label"><a href="${itemHref(item.project.id, item.id)}" title="${esc(item.title)}">${esc(item.title)}</a><span title="${esc(context)}">${esc(context)}</span></div>
         <div class="thermometer-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" aria-label="${esc(item.title)} progress${has ? '' : ' not set'}"><div class="thermometer-fill" style="width:${pct}%"></div></div>
         ${badge(item.status)}<span class="progress-value">${has ? pct + '%' : '—'}</span></div>`;
     }).join('') : '<div class="empty-note">No active work items.</div>';
   }
 
-  function renderFeed() {
-    const all = state.updates.slice().sort(byDateDesc);
-    const shown = state.feedAll ? all : all.slice(0, FEED_SIZE);
-    $('feed').innerHTML = shown.length ? shown.map((u) => {
-      const meta = [u.by ? 'by ' + esc(u.by) : '', u.progress !== null ? esc(u.progress) + '%' : ''].filter(Boolean).join(' · ');
-      return `<li class="feed-item"><div class="feed-date"><time datetime="${esc(u.date)}">${esc(formatDate(u.date))}</time></div>
-        <div class="feed-body"><div class="feed-line">${badge(u.status)}<span class="feed-where"><a href="${anchorHref(itemAnchor(u.item))}">${esc(u.item.title)}</a> · ${esc(u.project.name)} › ${esc(u.item.sub.name)}</span></div>
-        <p class="feed-summary">${rich(u.summary)}</p>${meta ? `<div class="feed-meta">${meta}</div>` : ''}</div></li>`;
-    }).join('') : '<li class="empty-note">No updates yet.</li>';
-    const more = $('feedMore');
-    more.hidden = all.length <= FEED_SIZE;
-    more.textContent = state.feedAll ? 'Show fewer' : `Show all ${all.length} updates`;
-    more.setAttribute('aria-expanded', String(state.feedAll));
+  function projectTile(p) {
+    const counts = countStatuses(p.items);
+    const pct = avgPct(p.items);
+    const latest = p.updates.slice().sort(byDateDesc)[0];
+    const legend = ITEM_STATUSES.filter((s) => counts[s]).map((s) => `<span><i style="background:${STATUS_COLOR[s]}"></i>${counts[s]} ${esc(s.toLowerCase())}</span>`).join('');
+    return `<a class="project-tile" href="${projectHref(p.id)}" data-project-tile="${esc(p.id)}">
+      <div class="tile-head"><h3>${esc(p.name)}</h3>${badge(p.status)}</div>
+      ${p.lead ? `<div class="tile-lead">Lead: ${esc(p.lead)}</div>` : ''}
+      <div class="tile-progress"><span>Overall progress</span><strong>${pct === null ? '—' : pct + '%'}</strong></div>
+      ${thermo(pct, `${p.name} overall progress`)}
+      <div class="tile-legend">${legend || '<span>No work items yet</span>'}</div>
+      <div class="tile-latest">${latest ? `<span>Latest update · ${esc(formatDate(latest.date))}</span><p>${esc(latest.summary)}</p>` : '<span>No updates yet</span>'}</div>
+      <div class="tile-foot"><span>${esc(plural(p.subprojects.length, 'subproject'))} · ${esc(plural(p.items.length, 'work item'))}</span><span class="tile-open">Open →</span></div>
+    </a>`;
   }
 
-  function renderProjectFilter() {
-    const select = $('projectFilter');
-    const sorted = state.projects.slice().sort((a, b) => a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }));
-    select.innerHTML = '<option value="">All projects</option>' + sorted.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+  function renderProjectGrid() {
+    $('projectsActions').innerHTML = state.canEdit ? `<button type="button" class="secondary small" data-create="project">${ICON_PLUS}New project</button>` : '';
+    $('projectGrid').innerHTML = state.projects.map(projectTile).join('')
+      || `<div class="panel empty">No projects yet.${state.canEdit ? ' Create the first one with “New project”.' : ''}</div>`;
   }
 
-  /* form fields (each label is linked to its field through a unique id) */
+  /* ---------- rendering: project page ---------- */
+  const matchesFilter = (i) => state.itemFilter === 'all' || (state.itemFilter === 'done' ? DONE.includes(i.status) : !DONE.includes(i.status));
+
+  function renderProjectPage(p) {
+    const box = $('projectView');
+    if (!p) {
+      document.title = BASE_TITLE;
+      box.innerHTML = `<nav class="crumbs" aria-label="Breadcrumb"><a href="#/">← All projects</a></nav>
+        <div class="panel empty">This project does not exist (any more). Go back to <a href="#/">all projects</a>.</div>`;
+      return;
+    }
+    document.title = `${p.name} · ${BASE_TITLE}`;
+    const counts = countStatuses(p.items);
+    const pct = avgPct(p.items);
+    const done = p.items.filter((i) => DONE.includes(i.status)).length;
+    const people = [p.lead ? `Lead: ${esc(p.lead)}` : '', p.team ? `Team: ${esc(p.team)}` : ''].filter(Boolean).join(' · ');
+    const heroActions = state.canEdit ? `<div class="hero-actions">
+        ${p.items.length ? `<button type="button" data-log-project="${esc(p.id)}">${ICON_PLUS}Log an update</button>` : ''}
+        <button type="button" class="secondary" data-create="subproject" data-project="${esc(p.id)}">${ICON_PLUS}Add subproject</button></div>` : '';
+    box.innerHTML = `
+      <nav class="crumbs" aria-label="Breadcrumb"><a href="#/">← All projects</a><span aria-hidden="true">/</span><span>${esc(p.name)}</span></nav>
+      <section class="panel hero" aria-labelledby="heroTitle">
+        <div class="hero-grid">
+          <div class="hero-info">
+            <div class="hero-title"><h2 id="heroTitle">${esc(p.name)}</h2>${badge(p.status)}${actionButtons('project', p.id, 'project ' + p.name)}</div>
+            ${people ? `<div class="hero-people">${people}</div>` : ''}
+            ${p.objective ? `<p class="hero-objective">${rich(p.objective)}</p>` : ''}
+          </div>
+          <div class="hero-stats">
+            <div class="hero-pct"><strong>${pct === null ? '—' : pct + '%'}</strong><span>overall progress</span></div>
+            ${thermo(pct, `${p.name} overall progress`)}
+            <div class="hero-done">${done} of ${esc(plural(p.items.length, 'work item'))} completed · ${esc(plural(p.updates.length, 'update'))}${p.lastDate ? ` · last on ${esc(formatDate(p.lastDate))}` : ''}</div>
+            ${p.items.length ? `<div class="count-chips">${countChips(counts)}</div>` : ''}
+          </div>
+        </div>
+        ${heroActions}
+      </section>
+      ${activityPanel(p)}
+      <div class="project-columns">
+        <div class="work-column">
+          <div class="section-title"><h2>Work items</h2>${filterControl()}</div>
+          ${p.subprojects.length ? p.subprojects.map(subBlock).join('') : `<div class="panel empty">No subprojects yet.${state.canEdit ? ' Use “Add subproject” above.' : ''}</div>`}
+        </div>
+        <aside class="recent-column">${recentPanel(p)}</aside>
+      </div>`;
+  }
+
+  function activityPanel(p) {
+    const rows = p.items.filter((i) => i.timeline.length);
+    if (!rows.length) return '';
+    const today = todayIso();
+    const first = Math.min(...rows.map((i) => dayNumber(i.start)));
+    const lastDay = Math.max(dayNumber(today), ...p.updates.map((u) => dayNumber(u.date)));
+    const span = Math.max(lastDay - first, 30);
+    const from = first - span * 0.03;
+    const to = first + span * 1.03;
+    const pos = (iso) => (((dayNumber(iso) - from) / (to - from)) * 100).toFixed(2);
+    // month ticks: one label every 1, 2, 3 or 6 months so that there are at most ~8 labels
+    const months = span / 30.44;
+    const step = months <= 8 ? 1 : months <= 16 ? 2 : months <= 30 ? 3 : 6;
+    const ticks = [];
+    const startDate = new Date(Math.ceil(from) * 86400000);
+    let y = startDate.getUTCFullYear();
+    let m = startDate.getUTCMonth() + 1; // first day of the next month
+    if (m > 11) { m = 0; y += 1; }
+    for (let k = 0; k < 120; k += 1) {
+      const day = Date.UTC(y, m, 1) / 86400000;
+      if (day > to) break;
+      if ((y * 12 + m) % step === 0) {
+        const label = new Date(day * 86400000).toLocaleDateString('en-GB', { month: 'short', year: '2-digit', timeZone: 'UTC' });
+        ticks.push(`<span class="tl-tick${ticks.length % 2 ? ' minor' : ''}" style="left:${(((day - from) / (to - from)) * 100).toFixed(2)}%">${esc(label)}</span>`);
+      }
+      m += 1;
+      if (m > 11) { m = 0; y += 1; }
+    }
+    const todayLine = `<span class="tl-today" style="left:${pos(today)}%"></span>`;
+    const rowsHtml = p.subprojects.flatMap((s) => s.items).filter((i) => i.timeline.length).map((i) => {
+      const startPos = Number(pos(i.start));
+      const endPos = Number(pos(DONE.includes(i.status) ? i.last : today));
+      const chronological = i.timeline.slice().reverse();
+      const dots = chronological.map((u, k) => {
+        const tip = `${formatDate(u.date)} · ${u.status}${u.progress !== null ? ` · ${u.progress}%` : ''}${u.by ? ` · ${u.by}` : ''}\n${u.summary}`;
+        return `<span class="tl-dot${k === chronological.length - 1 ? ' last' : ''}" style="left:${pos(u.date)}%;--c:${STATUS_COLOR[statusKey(u.status)]}" title="${esc(tip)}"></span>`;
+      }).join('');
+      return `<div class="tl-row"><a class="tl-label" href="${itemHref(p.id, i.id)}" title="${esc(i.title)}">${esc(i.title)}</a>
+        <div class="tl-track" role="img" aria-label="${esc(`${i.title}: ${plural(i.timeline.length, 'update')} from ${formatDate(i.start)} to ${formatDate(i.last)}`)}">
+        ${todayLine}<span class="tl-span" style="left:${startPos}%;width:${Math.max(endPos - startPos, 0.6).toFixed(2)}%;--c:${STATUS_COLOR[statusKey(i.status)]}"></span>${dots}</div></div>`;
+    }).join('');
+    const legend = ITEM_STATUSES.map((s) => `<span><i style="background:${STATUS_COLOR[s]}"></i>${esc(s)}</span>`).join('');
+    return `<section class="panel activity" aria-labelledby="activityTitle">
+      <div class="panel-head"><h3 id="activityTitle">Activity</h3><span class="muted">Each dot is an update (point at it to read it) · the thin vertical line is today</span></div>
+      <div class="tl"><div class="tl-row tl-axis-row"><span></span><div class="tl-axis">${ticks.join('')}${todayLine}</div></div>${rowsHtml}</div>
+      <div class="legend-inline">${legend}</div></section>`;
+  }
+
+  function filterControl() {
+    const options = [['all', 'All'], ['open', 'Open'], ['done', 'Done']];
+    return `<div class="segmented" role="group" aria-label="Show work items">${options.map(([value, label]) => `<button type="button" data-filter="${value}" aria-pressed="${state.itemFilter === value}">${label}</button>`).join('')}</div>`;
+  }
+
+  function subBlock(s) {
+    const pct = avgPct(s.items);
+    const visible = s.items.filter(matchesFilter);
+    const addItem = state.canEdit ? `<button type="button" class="secondary small" data-create="workItem" data-project="${esc(s.project.id)}" data-sub="${esc(s.id)}">${ICON_PLUS}Work item</button>` : '';
+    const meta = [s.lead ? `Lead: ${esc(s.lead)}` : '', esc(plural(s.items.length, 'work item')), pct !== null ? `${pct}% overall` : ''].filter(Boolean).join(' · ');
+    return `<section class="sub-block" id="${esc(subDomId(s))}">
+      <div class="sub-block-head">
+        <div class="sub-block-info"><h3>${esc(s.name)}</h3><div class="sub-block-meta">${meta}</div>
+          ${s.objective ? (s.objective.length > 170
+            ? `<p class="sub-block-objective clamp">${rich(s.objective)}</p><button type="button" class="linklike more-link" data-more aria-expanded="false">more</button>`
+            : `<p class="sub-block-objective">${rich(s.objective)}</p>`) : ''}</div>
+        <div class="sub-block-actions">${addItem}${actionButtons('subproject', `${s.project.id}/${s.id}`, 'subproject ' + s.name)}</div>
+      </div>
+      <div class="item-list">${s.items.length ? s.items.map(itemRow).join('') : '<div class="empty-note">No work items yet.</div>'}
+        ${s.items.length && !visible.length ? `<div class="empty-note">No ${state.itemFilter === 'done' ? 'completed' : 'open'} work items here.</div>` : ''}</div>
+    </section>`;
+  }
+
+  function itemRow(i) {
+    const key = itemKey(i);
+    const open = state.expanded.has(key);
+    const show = hasPct(i);
+    const pct = itemPct(i);
+    const meta = [
+      i.people ? esc(i.people) : '',
+      i.start ? `started ${esc(formatDate(i.start))}` : 'not started yet',
+      i.end ? `completed ${esc(formatDate(i.end))}` : (i.last && i.last !== i.start ? `last update ${esc(formatDate(i.last))}` : '')
+    ].filter(Boolean).join(' · ');
+    const toggleLabel = `${open ? 'Hide' : 'Show'} ${plural(i.timeline.length, 'update')}${i.description ? ' and description' : ''}`;
+    return `<article class="item-row${open ? ' open' : ''}" id="${esc(itemDomId(i))}" data-key="${esc(key)}"${matchesFilter(i) ? '' : ' hidden'}>
+      <div class="item-top">
+        <div class="item-main">
+          <div class="item-title"><i class="status-dot" style="background:${STATUS_COLOR[statusKey(i.status)]}"></i><h4>${esc(i.title)}</h4></div>
+          <div class="item-meta">${meta}</div>
+          ${i.nextAction ? `<div class="item-next"><span>Next</span>${rich(i.nextAction)}</div>` : ''}
+        </div>
+        <div class="item-progress">
+          <div class="item-progress-top">${badge(i.status)}<strong>${show ? pct + '%' : '—'}</strong></div>
+          ${thermo(show ? pct : null, `${i.title} progress`)}
+        </div>
+      </div>
+      <div class="item-bar">
+        <button type="button" class="linklike toggle" data-toggle="${esc(key)}" aria-expanded="${open}" data-label-open="Hide ${esc(plural(i.timeline.length, 'update'))}${i.description ? ' and description' : ''}" data-label-closed="Show ${esc(plural(i.timeline.length, 'update'))}${i.description ? ' and description' : ''}">${esc(toggleLabel)}</button>
+        <span class="item-tools">${state.canEdit ? `<button type="button" class="secondary small" data-log="${esc(key)}">${ICON_PLUS}Log update</button>` : ''}${actionButtons('workItem', key, 'work item ' + i.title)}</span>
+      </div>
+      <div class="item-details"${open ? '' : ' hidden'}>
+        ${i.description ? `<p class="work-desc">${rich(i.description)}</p>` : ''}
+        <div class="timeline">${i.timeline.length ? i.timeline.map(updateEntry).join('') : '<div class="muted">No updates have been logged yet.</div>'}</div>
+      </div>
+    </article>`;
+  }
+
+  function updateEntry(u) {
+    return `<div class="entry${state.canEdit ? ' editable' : ''}">${actionButtons('update', u.uid, `update of ${formatDate(u.date)}`)}<div class="entry-head"><strong><time datetime="${esc(u.date)}">${esc(formatDate(u.date))}</time></strong>${badge(u.status)}
+      ${u.by ? `<span class="muted">· ${esc(u.by)}</span>` : ''}${u.progress !== null ? `<span class="muted">· ${esc(u.progress)}%</span>` : ''}</div>
+      ${u.summary ? `<p>${rich(u.summary)}</p>` : ''}${u.notes ? `<p class="notes"><strong>Notes:</strong> ${rich(u.notes)}</p>` : ''}
+      ${u.nextAction ? `<p class="next"><strong>Next action:</strong> ${rich(u.nextAction)}</p>` : ''}</div>`;
+  }
+
+  function recentPanel(p) {
+    const all = p.updates.slice().sort(byDateDesc);
+    const shown = state.recentAll ? all : all.slice(0, RECENT_SIZE);
+    const entries = shown.map((u) => {
+      const meta = [u.by ? `by ${esc(u.by)}` : '', u.progress !== null ? `${esc(u.progress)}%` : ''].filter(Boolean).join(' · ');
+      return `<li><div class="recent-top"><time datetime="${esc(u.date)}">${esc(formatDate(u.date))}</time>${badge(u.status)}</div>
+        <a class="recent-item" href="${itemHref(p.id, u.item.id)}">${esc(u.item.title)}</a>
+        <p>${rich(u.summary)}</p>${meta ? `<div class="recent-meta">${meta}</div>` : ''}</li>`;
+    }).join('');
+    return `<section class="panel recent" aria-labelledby="recentTitle">
+      <div class="panel-head"><h3 id="recentTitle">Recent updates</h3><span class="count">${all.length}</span></div>
+      ${all.length ? `<ol class="recent-list">${entries}</ol>` : '<p class="empty-note">No updates yet.</p>'}
+      ${all.length > RECENT_SIZE ? `<button type="button" class="secondary small" data-recent-more>${state.recentAll ? 'Show fewer' : `Show all ${all.length}`}</button>` : ''}
+    </section>`;
+  }
+
+  function setItemOpen(row, open) {
+    const key = row.dataset.key;
+    if (open) state.expanded.add(key); else state.expanded.delete(key);
+    row.classList.toggle('open', open);
+    row.querySelector('.item-details').hidden = !open;
+    const button = row.querySelector('[data-toggle]');
+    button.setAttribute('aria-expanded', String(open));
+    button.textContent = open ? button.dataset.labelOpen : button.dataset.labelClosed;
+  }
+
+  /* ---------- forms and dialogs ---------- */
   let fieldSeq = 0;
   const field = (name, label, value, opts = {}) => {
     const id = `fld${(fieldSeq += 1)}`;
@@ -711,122 +960,6 @@
     + field('assignedTo', 'Assigned to', i.assignedTo, { max: 120, placeholder: 'Name(s)' })
     + area('description', 'Description', i.description, { max: 2000, placeholder: 'Question to answer, case to simulate, or expected result' });
 
-  function actionButtons(kind, ref, label) {
-    if (!state.canEdit) return '';
-    return `<span class="entity-actions"><button type="button" class="icon-button edit" data-edit="${kind}" data-ref="${esc(ref)}" title="Edit ${esc(label)}" aria-label="Edit ${esc(label)}">${ICON_EDIT}</button><button type="button" class="icon-button delete" data-delete="${kind}" data-ref="${esc(ref)}" title="Delete ${esc(label)}" aria-label="Delete ${esc(label)}">${ICON_DELETE}</button></span>`;
-  }
-
-  function renderAddProject() {
-    $('addProject').innerHTML = state.canEdit ? `<details class="panel add-panel" data-key="add-project"><summary>+ Add a project</summary>
-      <form class="grid form-box" data-form="project">${projectFields()}<div class="form-actions full"><button type="submit">Create project</button></div></form></details>` : '';
-  }
-
-  function renderProjects() {
-    $('projects').innerHTML = state.projects.length
-      ? state.projects.map(projectCard).join('')
-      : `<div class="panel empty">No projects yet.${state.canEdit ? ' Create the first one with "+ Add a project" above.' : ''}</div>`;
-  }
-
-  function projectCard(p) {
-    const people = [p.lead ? 'Lead: ' + esc(p.lead) : '', p.team ? 'Team: ' + esc(p.team) : ''].filter(Boolean).join(' · ');
-    const counts = [plural(p.subprojects.length, 'subproject'), plural(p.items.length, 'work item')];
-    if (p.lastDate) counts.push('last update ' + formatDate(p.lastDate));
-    const addSub = state.canEdit ? `<details class="form-details" data-key="add-sub-${esc(p.id)}"><summary>+ Add a subproject</summary>
-      <form class="grid form-box" data-form="subproject" data-project="${esc(p.id)}">${subFields()}<div class="form-actions full"><button type="submit">Create subproject</button></div></form></details>` : '';
-    return `<article class="project" id="${esc(projectAnchor(p))}" data-project="${esc(p.id)}">
-      <div class="project-head"><div><h3>${esc(p.name)}</h3>${people ? `<div class="project-people">${people}</div>` : ''}${p.objective ? `<p class="project-objective">${rich(p.objective)}</p>` : ''}</div>
-      <div class="head-actions">${badge(p.status)}${actionButtons('project', p.id, 'project ' + p.name)}</div></div>
-      <div class="project-body"><div class="muted">${esc(counts.join(' · '))}</div>
-      ${p.subprojects.length ? p.subprojects.map(subprojectCard).join('') : '<div class="empty">No subprojects yet.</div>'}${addSub}</div></article>`;
-  }
-
-  function subprojectCard(s) {
-    const anchor = subAnchor(s);
-    const addItem = state.canEdit ? `<details class="form-details" data-key="add-item-${esc(anchor)}"><summary>+ Add a work item</summary>
-      <form class="grid form-box" data-form="workItem" data-project="${esc(s.project.id)}" data-sub="${esc(s.id)}">${itemFields()}<div class="form-actions full"><button type="submit">Create work item</button></div></form></details>` : '';
-    const chips = `<div class="work-filter" role="group" aria-label="Filter work items of ${esc(s.name)}">
-        <button type="button" class="work-chip" aria-pressed="true" data-chip-all>All</button>
-        ${s.items.map((i) => `<button type="button" class="work-chip" aria-pressed="false" data-chip="${esc(itemAnchor(i))}">${esc(i.title)}</button>`).join('')}</div>`;
-    const body = s.items.length
-      ? `${chips}<details class="work-list" data-key="work-${esc(anchor)}"><summary data-total="${s.items.length}">Show all work items · ${s.items.length}</summary>${s.items.map(workItemCard).join('')}${addItem}</details>`
-      : `<div class="empty">No work items yet.</div>${addItem}`;
-    return `<section class="subproject" id="${esc(anchor)}"><div class="sub-head"><div><h4 class="sub-title">${esc(s.name)}</h4>
-      ${s.lead ? `<div class="muted">Lead: ${esc(s.lead)}</div>` : ''}${s.objective ? `<div class="sub-description">${rich(s.objective)}</div>` : ''}</div>
-      <div class="head-actions"><span class="badge">${esc(plural(s.items.length, 'work item'))}</span>${actionButtons('subproject', `${s.project.id}/${s.id}`, 'subproject ' + s.name)}</div></div>
-      <div class="sub-content">${body}</div></section>`;
-  }
-
-  function workItemCard(item) {
-    const has = Number.isFinite(item.progress);
-    const pct = has ? Math.max(0, Math.min(100, item.progress)) : null;
-    const dates = `${item.start ? formatDate(item.start) : '---'} / ${item.end ? formatDate(item.end) : '---'}`;
-    const log = state.canEdit ? `<div class="work-actions"><button type="button" class="secondary small" data-log="${esc(itemAnchor(item))}">${ICON_PLUS}Log an update</button></div>` : '';
-    return `<article class="work-item" id="${esc(itemAnchor(item))}">
-      <div class="work-head"><div><h5 class="work-title">${esc(item.title)}</h5>${item.people ? `<div class="muted">Assigned to: ${esc(item.people)}</div>` : ''}</div>
-      <div class="work-meta"><span class="work-dates" title="First update / completed on">${esc(dates)}</span>${badge(item.status)}${actionButtons('workItem', `${item.project.id}/${item.id}`, 'work item ' + item.title)}</div></div>
-      ${item.description ? `<p class="work-desc">${rich(item.description)}</p>` : ''}
-      ${has ? `<div class="progress-label"><span>Estimated progress</span><span>${esc(pct)}%</span></div><div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${esc(pct)}" aria-label="${esc(item.title)} progress"><span style="width:${esc(pct)}%"></span></div>` : ''}
-      ${item.nextAction ? `<div class="next"><strong>Next action:</strong> ${rich(item.nextAction)}</div>` : ''}
-      <div class="timeline">${item.timeline.length ? item.timeline.map(updateEntry).join('') : '<div class="muted">No updates have been logged yet.</div>'}</div>
-      ${log}</article>`;
-  }
-
-  function updateEntry(u) {
-    return `<div class="entry${state.canEdit ? ' editable' : ''}">${actionButtons('update', u.uid, `update of ${formatDate(u.date)}`)}<div class="entry-head"><strong><time datetime="${esc(u.date)}">${esc(formatDate(u.date))}</time></strong>${badge(u.status)}
-      ${u.by ? `<span class="muted">· ${esc(u.by)}</span>` : ''}${u.progress !== null ? `<span class="muted">· ${esc(u.progress)}%</span>` : ''}</div>
-      ${u.summary ? `<p>${rich(u.summary)}</p>` : ''}${u.notes ? `<p class="notes"><strong>Notes:</strong> ${rich(u.notes)}</p>` : ''}
-      ${u.nextAction ? `<p class="next"><strong>Next action:</strong> ${rich(u.nextAction)}</p>` : ''}</div>`;
-  }
-
-  function renderAccount() {
-    const who = state.login ? `<strong>${esc(state.login)}</strong>` : 'GitHub';
-    $('account').innerHTML = `Connected as ${who}${state.canEdit ? '' : ' (read-only)'} · <a href="${esc(githubUrl('GUIDE.md'))}" target="_blank" rel="noopener">Guide</a> · <button type="button" class="linklike" id="signOut">Sign out</button>`;
-  }
-
-  /* ---------- chips, filter, links ---------- */
-  function applyProjectFilter() {
-    const value = $('projectFilter').value;
-    document.querySelectorAll('.project[data-project]').forEach((card) => { card.hidden = Boolean(value) && card.dataset.project !== value; });
-  }
-  function applyChips(section) {
-    const all = section.querySelector('[data-chip-all]');
-    const summary = section.querySelector('.work-list > summary');
-    if (!all || !summary) return;
-    const selected = new Set([...section.querySelectorAll('[data-chip][aria-pressed="true"]')].map((b) => b.dataset.chip));
-    all.setAttribute('aria-pressed', String(!selected.size));
-    section.querySelectorAll('.work-item').forEach((card) => { card.hidden = selected.size > 0 && !selected.has(card.id); });
-    const total = Number(summary.dataset.total);
-    summary.textContent = selected.size ? `Show selected work items · ${selected.size} of ${total}` : `Show all work items · ${total}`;
-  }
-  function onChipClick(button) {
-    const section = button.closest('.subproject');
-    if (button.hasAttribute('data-chip-all')) section.querySelectorAll('[data-chip]').forEach((b) => b.setAttribute('aria-pressed', 'false'));
-    else button.setAttribute('aria-pressed', button.getAttribute('aria-pressed') === 'true' ? 'false' : 'true');
-    applyChips(section);
-    section.querySelector('.work-list').open = true;
-  }
-  function reveal(hash, smooth) {
-    let id;
-    try { id = decodeURIComponent(String(hash).replace(/^#/, '')); } catch (err) { return; }
-    const target = id && document.getElementById(id);
-    if (!target || !target.closest('#projects')) return;
-    const card = target.closest('.project');
-    if (card && card.hidden) { $('projectFilter').value = ''; applyProjectFilter(); }
-    if (target.classList.contains('work-item') && target.hidden) {
-      const section = target.closest('.subproject');
-      section.querySelectorAll('[data-chip]').forEach((b) => b.setAttribute('aria-pressed', 'false'));
-      applyChips(section);
-    }
-    for (let d = target.closest('details'); d; d = d.parentElement && d.parentElement.closest('details')) d.open = true;
-    target.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'start' });
-    if (target.classList.contains('work-item')) {
-      target.classList.remove('highlight');
-      void target.offsetWidth; // restart the animation
-      target.classList.add('highlight');
-    }
-  }
-
-  /* ---------- forms and dialogs ---------- */
   function formValues(form) {
     const values = {};
     new FormData(form).forEach((v, k) => { values[k] = String(v).trim(); });
@@ -844,67 +977,84 @@
     return true;
   }
 
-  async function onFormSubmit(event) {
-    const form = event.target.closest('form[data-form]');
-    if (!form) return;
-    event.preventDefault();
-    if (!form.reportValidity()) return;
-    const kind = form.dataset.form;
-    const nameField = kind === 'workItem' ? 'title' : 'name';
-    if (!requireText(form, nameField, 'Please fill in this field.')) return;
-    const f = formValues(form);
-    const button = form.querySelector('button[type="submit"]');
-    const p = state.projectsById.get(form.dataset.project);
-    if (kind === 'project') await runSave(button, () => act.addProject(f), `Project "${f.name}" created.`);
-    else if (kind === 'subproject' && p) await runSave(button, () => act.addSubproject(p, f), `Subproject "${f.name}" created.`);
-    else if (kind === 'workItem' && p) {
-      const s = p.subsById.get(form.dataset.sub);
-      if (s) await runSave(button, () => act.addWorkItem(s, f), `Work item "${f.title}" created.`);
-    }
-  }
-
   function lookup(kind, ref) {
     if (kind === 'project') return state.projectsById.get(ref);
     if (kind === 'update') return state.updatesByUid.get(ref);
-    const [pid, id] = ref.split('/');
+    const [pid, id] = String(ref).split('/');
     const p = state.projectsById.get(pid);
     if (!p) return null;
     return kind === 'subproject' ? p.subsById.get(id) : p.itemsById.get(id);
   }
 
-  let editing = null; // { kind, target }
-  function openEditDialog(kind, target) {
-    editing = { kind, target };
-    const titles = { project: 'Edit project', subproject: 'Edit subproject', workItem: 'Edit work item' };
-    $('editTitle').textContent = titles[kind];
-    $('editFields').innerHTML = kind === 'project' ? projectFields(target) : kind === 'subproject' ? subFields(target) : itemFields(target);
+  // One dialog to create or edit a project, a subproject or a work item.
+  let entity = null; // { kind, mode, target, parent }
+  const KIND_NAME = { project: 'project', subproject: 'subproject', workItem: 'work item' };
+  function openEntityDialog(kind, mode, target, parent) {
+    entity = { kind, mode, target, parent };
+    $('editTitle').textContent = `${mode === 'create' ? 'New' : 'Edit'} ${KIND_NAME[kind]}`;
+    const context = kind === 'subproject' && parent ? `in ${parent.name}`
+      : kind === 'workItem' && parent ? `in ${parent.project.name} › ${parent.name}`
+        : kind === 'workItem' && target ? `in ${target.project.name} › ${target.sub.name}`
+          : kind === 'subproject' && target ? `in ${target.project.name}` : '';
+    $('editContext').textContent = context;
+    $('editFields').innerHTML = kind === 'project' ? projectFields(target || {}) : kind === 'subproject' ? subFields(target || {}) : itemFields(target || {});
+    $('editSubmit').textContent = mode === 'create' ? `Create ${KIND_NAME[kind]}` : 'Save changes';
     $('editDialog').showModal();
     const first = $('editFields').querySelector('input');
     if (first) first.focus();
   }
-  async function onEditSubmit(event) {
+  async function onEntitySubmit(event) {
     event.preventDefault();
     const form = event.currentTarget;
-    if (!editing || !form.reportValidity()) return;
-    const { kind, target } = editing;
+    if (!entity || !form.reportValidity()) return;
+    const { kind, mode, target, parent } = entity;
     if (!requireText(form, kind === 'workItem' ? 'title' : 'name', 'Please fill in this field.')) return;
     const f = formValues(form);
-    const button = form.querySelector('button[type="submit"]');
-    const work = kind === 'project' ? () => act.editProject(target, f) : kind === 'subproject' ? () => act.editSubproject(target, f) : () => act.editWorkItem(target, f);
-    if (await runSave(button, work, 'Changes saved.')) $('editDialog').close();
+    const name = kind === 'workItem' ? f.title : f.name;
+    let createdProject = '';
+    let work;
+    if (mode === 'create') {
+      work = kind === 'project' ? async () => { createdProject = await act.addProject(f); }
+        : kind === 'subproject' ? () => act.addSubproject(parent, f)
+          : () => act.addWorkItem(parent, f);
+    } else {
+      work = kind === 'project' ? () => act.editProject(target, f)
+        : kind === 'subproject' ? () => act.editSubproject(target, f)
+          : () => act.editWorkItem(target, f);
+    }
+    const message = mode === 'create' ? `${KIND_NAME[kind][0].toUpperCase()}${KIND_NAME[kind].slice(1)} "${name}" created.` : 'Changes saved.';
+    if (await runSave($('editSubmit'), work, message)) {
+      $('editDialog').close();
+      if (createdProject) location.hash = projectHref(createdProject);
+    }
   }
 
+  // The update dialog: opened on one work item, or on a project with a work item selector.
   let dialogItem = null;
   let dialogUpdate = null;
-  function openUpdateDialog(item, update) {
+  let dialogProject = null;
+  function setUpdateDefaults(item) {
+    const f = $('updateForm').elements;
+    f.status.value = item.status === 'To do' || !ITEM_STATUSES.includes(item.status) ? 'In progress' : item.status;
+    f.progress.placeholder = Number.isFinite(item.progress) ? `Currently ${item.progress}` : 'Optional';
+  }
+  function openUpdateDialog(item, update, project) {
     dialogItem = item;
     dialogUpdate = update || null;
+    dialogProject = project || null;
     const form = $('updateForm');
     form.reset();
-    $('updateDialogTitle').textContent = update ? 'Edit update' : 'Log an update';
-    $('updateContext').textContent = `${item.project.name} › ${item.sub.name} › ${item.title}`;
-    $('updateSubmit').textContent = update ? 'Save changes' : 'Save update';
     const f = form.elements;
+    const chooser = $('fItem');
+    $('fItemRow').hidden = !project;
+    chooser.disabled = !project;
+    if (project) {
+      chooser.innerHTML = project.subprojects.filter((s) => s.items.length).map((s) => `<optgroup label="${esc(s.name)}">${s.items.map((i) => `<option value="${esc(i.id)}">${esc(i.title)}</option>`).join('')}</optgroup>`).join('');
+      chooser.value = item.id;
+    }
+    $('updateDialogTitle').textContent = update ? 'Edit update' : 'Log an update';
+    $('updateContext').textContent = project ? project.name : `${item.project.name} › ${item.sub.name} › ${item.title}`;
+    $('updateSubmit').textContent = update ? 'Save changes' : 'Save update';
     if (update) {
       f.date.value = update.date;
       f.status.value = ITEM_STATUSES.includes(update.status) ? update.status : 'In progress';
@@ -916,20 +1066,21 @@
       f.progress.placeholder = 'Optional';
     } else {
       f.date.value = todayIso();
-      f.status.value = item.status === 'To do' || !ITEM_STATUSES.includes(item.status) ? 'In progress' : item.status;
-      f.progress.placeholder = Number.isFinite(item.progress) ? `Currently ${item.progress}` : 'Optional';
+      setUpdateDefaults(item);
       try { f.by.value = localStorage.getItem(BY_KEY) || ''; } catch (err) { /* storage unavailable */ }
     }
     $('updateDialog').showModal();
-    f.summary.focus();
+    (project ? chooser : f.summary).focus();
   }
   async function onUpdateSubmit(event) {
     event.preventDefault();
     const form = event.currentTarget;
     if (!dialogItem || !form.reportValidity()) return;
     const f = form.elements;
+    const item = dialogProject ? dialogProject.itemsById.get($('fItem').value) : dialogItem;
+    if (!item) return;
     const u = {
-      date: f.date.value, workItem: dialogItem.id, by: f.by.value.trim(), status: f.status.value,
+      date: f.date.value, workItem: item.id, by: f.by.value.trim(), status: f.status.value,
       progress: f.progress.value.trim() === '' ? null : Number(f.progress.value),
       summary: f.summary.value.trim(), nextAction: f.nextAction.value.trim(), notes: f.notes.value.trim()
     };
@@ -939,7 +1090,6 @@
       f.progress.setCustomValidity('Use a number from 0 to 100.'); f.progress.reportValidity(); f.progress.setCustomValidity(''); return;
     }
     try { if (u.by) localStorage.setItem(BY_KEY, u.by); } catch (err) { /* storage unavailable */ }
-    const item = dialogItem;
     const old = dialogUpdate;
     const work = old ? () => act.editUpdate(old, u) : () => act.addUpdate(item, u);
     if (await runSave($('updateSubmit'), work, old ? 'Update changed.' : 'Update saved.')) $('updateDialog').close();
@@ -957,7 +1107,8 @@
     };
     if (!window.confirm(`${questions[kind]}\n\n(It can still be recovered later from the history of the data repository on GitHub.)`)) return;
     const work = { project: () => act.deleteProject(target), subproject: () => act.deleteSubproject(target), workItem: () => act.deleteWorkItem(target), update: () => act.deleteUpdate(target) }[kind];
-    await runSave(button, work, 'Deleted.');
+    const ok = await runSave(button, work, 'Deleted.');
+    if (ok && kind === 'project' && state.route.projectId === target.id) location.hash = '#/';
   }
 
   /* ---------- connect / sign out ---------- */
@@ -971,10 +1122,11 @@
     state.site = null; state.files = new Map(); state.loadProblems = [];
     rebuild();
     state.problems = [];
-    ['alerts', 'feed', 'activeList', 'projects', 'addProject', 'statusLegend', 'account', 'headerMeta'].forEach((id) => { $(id).innerHTML = ''; });
+    state.expanded = new Set();
+    ['alerts', 'activeList', 'projectGrid', 'projectsActions', 'projectView', 'statusLegend', 'account', 'headerMeta'].forEach((id) => { $(id).innerHTML = ''; });
     ['statTotal', 'statDone', 'statBlocked', 'statActive'].forEach((id) => { $(id).textContent = '0'; });
     $('statusRing').style.background = '';
-    $('projectFilter').innerHTML = '<option value="">All projects</option>';
+    document.title = BASE_TITLE;
   }
   async function connectWith(token, remember) {
     state.token = token;
@@ -998,8 +1150,7 @@
     $('dashboard').hidden = false;
     try {
       await loadAll();
-      render();
-      if (location.hash) reveal(location.hash, false);
+      onRouteChange();
     } catch (err) {
       renderAccount();
       $('alerts').innerHTML = `<div class="alert error" role="alert"><h2>The project data could not be loaded</h2><p>${esc(errorText(err))}</p>
@@ -1015,24 +1166,60 @@
 
   function onDocumentClick(event) {
     const t = event.target;
-    const chip = t.closest('.work-chip');
-    if (chip) { onChipClick(chip); return; }
+    const toggle = t.closest('[data-toggle]');
+    if (toggle) {
+      const row = toggle.closest('.item-row');
+      if (row) setItemOpen(row, !row.classList.contains('open'));
+      return;
+    }
+    const filter = t.closest('[data-filter]');
+    if (filter) { state.itemFilter = filter.dataset.filter; render(); return; }
+    if (t.closest('[data-recent-more]')) { state.recentAll = !state.recentAll; render(); return; }
+    const more = t.closest('[data-more]');
+    if (more) {
+      const paragraph = more.previousElementSibling;
+      const open = !paragraph.classList.contains('expanded');
+      paragraph.classList.toggle('expanded', open);
+      more.textContent = open ? 'less' : 'more';
+      more.setAttribute('aria-expanded', String(open));
+      return;
+    }
+    if (t.closest('#signOut')) { signOut(); return; }
+    if (state.busy && t.closest('[data-create],[data-log],[data-log-project],[data-edit],[data-delete]')) return;
+    const create = t.closest('[data-create]');
+    if (create) {
+      const kind = create.dataset.create;
+      const p = state.projectsById.get(create.dataset.project);
+      if (kind === 'project') openEntityDialog('project', 'create');
+      else if (kind === 'subproject' && p) openEntityDialog('subproject', 'create', null, p);
+      else if (kind === 'workItem' && p && p.subsById.get(create.dataset.sub)) openEntityDialog('workItem', 'create', null, p.subsById.get(create.dataset.sub));
+      return;
+    }
+    const logProject = t.closest('[data-log-project]');
+    if (logProject) {
+      const p = state.projectsById.get(logProject.dataset.logProject);
+      if (p && p.items.length) openUpdateDialog(p.items.find((i) => !DONE.includes(i.status)) || p.items[0], null, p);
+      return;
+    }
     const log = t.closest('[data-log]');
-    if (log) { const item = state.itemsByAnchor.get(log.dataset.log); if (item && !state.busy) openUpdateDialog(item); return; }
+    if (log) { const item = lookup('workItem', log.dataset.log); if (item) openUpdateDialog(item); return; }
     const edit = t.closest('[data-edit]');
     if (edit) {
-      if (state.busy) return;
       const target = lookup(edit.dataset.edit, edit.dataset.ref);
       if (!target) return;
       if (edit.dataset.edit === 'update') openUpdateDialog(target.item, target);
-      else openEditDialog(edit.dataset.edit, target);
+      else openEntityDialog(edit.dataset.edit, 'edit', target);
       return;
     }
     const del = t.closest('[data-delete]');
-    if (del) { if (!state.busy) onDelete(del); return; }
-    if (t.closest('#signOut')) { signOut(); return; }
-    const link = t.closest('a[href^="#"]');
-    if (link && link.getAttribute('href') === location.hash) { event.preventDefault(); reveal(location.hash, true); }
+    if (del) { onDelete(del); return; }
+    // clicking a link to the work item that is already in the address: open and show it again
+    const link = t.closest('a[href^="#/project/"]');
+    if (link && link.getAttribute('href') === location.hash) {
+      event.preventDefault();
+      const r = parseRoute();
+      if (r.itemId) focusItem(r.projectId, r.itemId);
+    }
   }
 
   function bindStaticEvents() {
@@ -1043,18 +1230,19 @@
       $('tokenInput').value = '';
       connectWith(token, $('rememberToken').checked);
     });
-    $('projectFilter').addEventListener('change', applyProjectFilter);
-    $('feedMore').addEventListener('click', () => { state.feedAll = !state.feedAll; renderFeed(); });
     $('updateForm').addEventListener('submit', onUpdateSubmit);
-    $('editForm').addEventListener('submit', onEditSubmit);
+    $('editForm').addEventListener('submit', onEntitySubmit);
+    $('fItem').addEventListener('change', () => {
+      const item = dialogProject && dialogProject.itemsById.get($('fItem').value);
+      if (item && !dialogUpdate) { dialogItem = item; setUpdateDefaults(item); }
+    });
     ['updateDialog', 'editDialog'].forEach((id) => {
       const dialog = $(id);
       dialog.addEventListener('click', (e) => { if (e.target === dialog) dialog.close(); });
       dialog.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', () => dialog.close()));
     });
-    document.addEventListener('submit', onFormSubmit);
     document.addEventListener('click', onDocumentClick);
-    window.addEventListener('hashchange', () => reveal(location.hash, true));
+    window.addEventListener('hashchange', () => { if (state.token && !$('dashboard').hidden) onRouteChange(); });
   }
 
   function init() {
@@ -1071,7 +1259,7 @@
   }
 
   // Handy for debugging from the browser console (e.g. CFD.state.items).
-  window.CFD = { state, deriveItem, projectStatus, formatDate, rich, esc, slugify, validateProjectData };
+  window.CFD = { state, deriveItem, projectStatus, formatDate, rich, esc, slugify, validateProjectData, itemPct, avgPct };
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
   else init();

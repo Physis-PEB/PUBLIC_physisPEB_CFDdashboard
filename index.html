@@ -21,11 +21,11 @@
     <div class="header-inner">
       <div class="header-copy">
         <div class="eyebrow">Physis PEB | Performances Department</div>
-        <h1>CFD Projects</h1>
+        <h1><a class="home-link" href="#/">CFD Projects</a></h1>
         <p class="lede">Shared log of our CFD simulation work: what is running, what is done and what comes next.</p>
         <p class="header-meta" id="headerMeta" aria-live="polite"></p>
       </div>
-      <img class="brand-logo" src="assets/img/physis-logo.svg" alt="Physis PEB logo" width="118" height="118">
+      <a href="#/" class="brand-link" aria-label="Home"><img class="brand-logo" src="assets/img/physis-logo.svg" alt="Physis PEB logo" width="118" height="118"></a>
     </div>
   </header>
 
@@ -62,45 +62,38 @@
     </section>
 
     <div id="dashboard" hidden>
-      <section class="panel" aria-labelledby="overviewTitle">
-        <h2 id="overviewTitle" class="visually-hidden">Overview</h2>
-        <div class="overview-summary">
-          <div class="status-distribution">
-            <div class="status-ring" id="statusRing" role="img" aria-label="Work items by status">
-              <div class="status-ring-core"><strong id="statTotal">0</strong><span>work items</span></div>
+      <div id="homeView">
+        <section class="panel" aria-labelledby="overviewTitle">
+          <h2 id="overviewTitle" class="visually-hidden">Overview</h2>
+          <div class="overview-summary">
+            <div class="status-distribution">
+              <div class="status-ring" id="statusRing" role="img" aria-label="Work items by status">
+                <div class="status-ring-core"><strong id="statTotal">0</strong><span>work items</span></div>
+              </div>
+              <ul class="status-legend" id="statusLegend"></ul>
             </div>
-            <ul class="status-legend" id="statusLegend"></ul>
+            <div class="summary-metrics">
+              <div class="summary-metric completed"><strong id="statDone">0</strong><span>Completed + Extended</span></div>
+              <div class="summary-metric blocked"><strong id="statBlocked">0</strong><span>Blocked</span></div>
+              <div class="summary-metric active"><strong id="statActive">0</strong><span>Active work items</span></div>
+            </div>
           </div>
-          <div class="summary-metrics">
-            <div class="summary-metric completed"><strong id="statDone">0</strong><span>Completed + Extended</span></div>
-            <div class="summary-metric blocked"><strong id="statBlocked">0</strong><span>Blocked</span></div>
-            <div class="summary-metric active"><strong id="statActive">0</strong><span>Active work items</span></div>
+          <div class="active-work-section">
+            <div class="panel-head"><h3>Active work progress</h3></div>
+            <div id="activeHeading" class="active-progress-heading" hidden>
+              <span>Work item</span>
+              <div class="scale-row" aria-hidden="true"><span>0%</span><span>25%</span><span>50%</span><span>75%</span><span>100%</span></div>
+              <span>Status</span><span>Progress</span>
+            </div>
+            <div id="activeList" class="active-progress-list"></div>
           </div>
-        </div>
-        <div class="active-work-section">
-          <div class="panel-head"><h3>Active work progress</h3></div>
-          <div id="activeHeading" class="active-progress-heading" hidden>
-            <span>Work item</span>
-            <div class="scale-row" aria-hidden="true"><span>0%</span><span>25%</span><span>50%</span><span>75%</span><span>100%</span></div>
-            <span>Status</span><span>Progress</span>
-          </div>
-          <div id="activeList" class="active-progress-list"></div>
-        </div>
-      </section>
+        </section>
 
-      <section class="panel" aria-labelledby="feedTitle">
-        <div class="panel-head"><h2 id="feedTitle">Latest updates</h2></div>
-        <ol class="feed" id="feed"></ol>
-        <button type="button" class="secondary small feed-more" id="feedMore" hidden>Show all updates</button>
-      </section>
-
-      <div class="section-title">
-        <h2>Projects</h2>
-        <label class="visually-hidden" for="projectFilter">Show project</label>
-        <select id="projectFilter"><option value="">All projects</option></select>
+        <div class="section-title"><h2>Projects</h2><span id="projectsActions"></span></div>
+        <div class="project-grid" id="projectGrid"></div>
       </div>
-      <div id="addProject"></div>
-      <div id="projects"></div>
+
+      <div id="projectView" hidden></div>
     </div>
   </main>
 
@@ -121,6 +114,10 @@
         <button type="button" class="secondary dialog-close" data-close aria-label="Close">×</button>
       </div>
       <div class="grid form-box">
+        <div class="full" id="fItemRow" hidden>
+          <label for="fItem">Work item *</label>
+          <select id="fItem" name="workItemChoice" disabled></select>
+        </div>
         <div><label for="fDate">Date *</label><input id="fDate" name="date" type="date" required></div>
         <div>
           <label for="fStatus">Status *</label>
@@ -155,13 +152,16 @@
   <dialog id="editDialog" aria-labelledby="editTitle">
     <form id="editForm">
       <div class="dialog-head">
-        <h2 id="editTitle">Edit</h2>
+        <div>
+          <h2 id="editTitle">Edit</h2>
+          <div class="muted" id="editContext"></div>
+        </div>
         <button type="button" class="secondary dialog-close" data-close aria-label="Close">×</button>
       </div>
       <div class="grid form-box" id="editFields"></div>
       <div class="dialog-actions">
         <button type="button" class="secondary" data-close>Cancel</button>
-        <button type="submit">Save changes</button>
+        <button type="submit" id="editSubmit">Save changes</button>
       </div>
     </form>
   </dialog>
