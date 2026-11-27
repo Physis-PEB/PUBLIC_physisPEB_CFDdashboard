@@ -118,7 +118,12 @@
           <label for="fItem">Work item *</label>
           <select id="fItem" name="workItemChoice" disabled></select>
         </div>
-        <div><label for="fDate">Date *</label><input id="fDate" name="date" type="date" required></div>
+        <div><label for="fStart">Start *</label><input id="fStart" name="start" type="date" required></div>
+        <div>
+          <label for="fEnd">End</label><input id="fEnd" name="end" type="date">
+        </div>
+        <p class="field-hint full">Leave <strong>End</strong> empty while the step is still running (shown as “present”): it gets an end date
+          automatically when the next step of this work item is logged. A completed step without an end gets its start date as a reference.</p>
         <div>
           <label for="fStatus">Status *</label>
           <select id="fStatus" name="status" required>
@@ -130,13 +135,13 @@
             <option>Extended</option>
           </select>
         </div>
+        <div><label for="fProgress">Progress (%)</label><input id="fProgress" name="progress" type="number" min="0" max="100" step="1" inputmode="numeric" placeholder="Optional"></div>
         <div class="full">
           <label for="fSummary">Update / result *</label>
           <textarea id="fSummary" name="summary" required maxlength="3000" placeholder="What did you do? What result, decision or issue came up?"></textarea>
         </div>
-        <div><label for="fProgress">Progress (%)</label><input id="fProgress" name="progress" type="number" min="0" max="100" step="1" inputmode="numeric" placeholder="Optional"></div>
         <div><label for="fBy">By</label><input id="fBy" name="by" maxlength="120" placeholder="Your name" autocomplete="name"></div>
-        <div class="full"><label for="fNext">Next action</label><input id="fNext" name="nextAction" maxlength="1000" placeholder="Next concrete step"></div>
+        <div><label for="fNext">Next action</label><input id="fNext" name="nextAction" maxlength="1000" placeholder="Next concrete step"></div>
         <div class="full">
           <label for="fNotes">Notes / decisions / blockers</label>
           <textarea id="fNotes" name="notes" maxlength="3000" placeholder="Optional. Links (https://…) become clickable."></textarea>

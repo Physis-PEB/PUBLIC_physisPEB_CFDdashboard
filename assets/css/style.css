@@ -192,7 +192,7 @@ dialog > form { padding: 22px; } /* padding lives on the form, so a click on the
 .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px; }
 .full { grid-column: 1 / -1; }
 .form-box { background: #191a20; border: 1px solid var(--line-2); border-radius: 10px; padding: 14px; }
-.field-hint { color: var(--faint); font-size: 12px; margin-top: 4px; }
+.field-hint { color: var(--faint); font-size: 12px; margin: -4px 0 0; }
 .dialog-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 10px; margin-top: 15px; }
 
 /* ---------- Footer ---------- */
@@ -329,12 +329,14 @@ body.saving { cursor: progress; }
 .tl-label:hover { color: var(--pink-soft); text-decoration: underline; }
 .tl-track { position: relative; height: 24px; }
 .tl-track::before { content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 1px; background: #2d2e37; }
-.tl-span { position: absolute; top: 50%; height: 4px; border-radius: 99px; background: var(--c); opacity: .4; transform: translateY(-50%); }
+.tl-seg { position: absolute; top: 50%; height: 8px; border-radius: 4px; background: var(--c); opacity: .55; transform: translateY(-50%); cursor: help; }
+.tl-seg.open { background: linear-gradient(90deg, var(--c) 60%, transparent); } /* running step: fades towards today */
+.tl-seg:hover { opacity: .9; }
 .tl-dot {
-  position: absolute; top: 50%; z-index: 1; width: 11px; height: 11px; border: 2px solid var(--panel); border-radius: 50%;
+  position: absolute; top: 50%; z-index: 1; width: 9px; height: 9px; border: 2px solid var(--panel); border-radius: 50%;
   background: var(--c); transform: translate(-50%, -50%); cursor: help; transition: transform .12s;
 }
-.tl-dot.last { width: 15px; height: 15px; }
+.tl-dot.last { width: 13px; height: 13px; }
 .tl-dot:hover { z-index: 2; transform: translate(-50%, -50%) scale(1.4); }
 .tl-today { position: absolute; top: -3px; bottom: -3px; width: 2px; background: #ffffff30; }
 .tl-axis { position: relative; height: 20px; border-bottom: 1px solid var(--line); }

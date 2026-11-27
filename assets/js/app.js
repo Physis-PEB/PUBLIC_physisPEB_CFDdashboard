@@ -10,6 +10,9 @@
      #/project/<id>             one project: progress, activity timeline, work items, recent updates
      #/project/<id>/<itemId>    same, opened on one work item
 
+   Steps: every update is a step with a "start" and an "end" date (end null = still running, shown as
+   "present"). Logging a new step ends the previous running step of the same work item on the new start date.
+
    Status rules (same as the original Google Apps Script tracker):
    - a work item's status is the status of its latest update (by date; for the same date, the one later
      in the file wins), its progress is the latest update that has a number, its next action comes from
@@ -314,8 +317,16 @@
     list(raw.updates).forEach((rawUpdate, ui) => {
       const where = `update #${ui + 1}`;
       if (!isObject(rawUpdate)) { problem(file, `${where} is not an object { ... } and was skipped.`); return; }
-      const date = text(rawUpdate.date);
-      if (!isValidDate(date)) { problem(file, `${where}: "date" ${JSON.stringify(rawUpdate.date)} must look like "2026-11-27". The update was skipped.`); return; }
+      const startRaw = rawUpdate.start !== undefined ? rawUpdate.start : rawUpdate.date; // "date" = old format
+      const date = text(startRaw);
+      if (!isValidDate(date)) { problem(file, `${where}: "start" ${JSON.stringify(startRaw)} must look like "2026-11-27". The update was skipped.`); return; }
+      let end = null;
+      if (rawUpdate.end !== undefined && rawUpdate.end !== null && rawUpdate.end !== '') {
+        const e = text(rawUpdate.end);
+        if (!isValidDate(e)) problem(file, `${where} (${date}): "end" ${JSON.stringify(rawUpdate.end)} must look like "2026-11-27", or be null while the step is still running.`);
+        else if (e < date) problem(file, `${where} (${date}): "end" (${e}) is before "start".`);
+        else end = e;
+      }
       const item = project.itemsById.get(text(rawUpdate.workItem));
       if (!item) { problem(file, `${where} (${date}): "workItem" ${JSON.stringify(rawUpdate.workItem)} does not match any work item id in this file. The update was skipped.`); return; }
       let status = text(rawUpdate.status);
@@ -333,7 +344,7 @@
         }
       }
       const update = {
-        uid: `${fileId}/${ui}`, index: ui, raw: rawUpdate, date, item, project, status, progress, by: text(rawUpdate.by),
+        uid: `${fileId}/${ui}`, index: ui, raw: rawUpdate, date, start: date, end, item, project, status, progress, by: text(rawUpdate.by),
         summary: text(rawUpdate.summary), nextAction: text(rawUpdate.nextAction), notes: text(rawUpdate.notes)
       };
       if (!update.summary) problem(file, `${where} (${date}): "summary" is empty.`);
@@ -363,8 +374,8 @@
     item.timeline = ordered.slice().reverse();
     item.start = ordered.length ? ordered[0].date : '';
     item.last = ordered.length ? ordered[ordered.length - 1].date : '';
-    const completed = ordered.filter((u) => u.status === 'Completed');
-    item.end = DONE.includes(item.status) && completed.length ? completed[completed.length - 1].date : '';
+    const lastStep = ordered[ordered.length - 1];
+    item.end = DONE.includes(item.status) && lastStep ? (lastStep.end || lastStep.date) : ''; // finished on
     item.people = uniqueNames([item.assignedTo, ...ordered.map((u) => u.by)]).join(', ');
   }
 
@@ -388,6 +399,19 @@
     const counts = Object.fromEntries(ITEM_STATUSES.map((s) => [s, 0]));
     items.forEach((i) => { counts[statusKey(i.status)] += 1; });
     return counts;
+  }
+
+  /* ---------- steps ---------- */
+  const stepStart = (x) => text(x.start !== undefined ? x.start : x.date);
+  const stepRange = (u) => `${formatDate(u.start)} – ${u.end ? formatDate(u.end) : 'present'}`;
+  // A step ends when the next step of the same work item starts: give the previous running step that end date.
+  function closePreviousStep(updates, itemId, start) {
+    let prev = null;
+    updates.forEach((x, idx) => {
+      if (!isObject(x) || x.workItem !== itemId || !isValidDate(stepStart(x)) || stepStart(x) > start) return;
+      if (!prev || stepStart(x) > stepStart(prev.x) || (stepStart(x) === stepStart(prev.x) && idx > prev.idx)) prev = { x, idx };
+    });
+    if (prev && (prev.x.end === undefined || prev.x.end === null || prev.x.end === '')) prev.x.end = start;
   }
 
   /* ---------- checks before saving (same rules as tools/validate_data.py) ---------- */
@@ -417,8 +441,10 @@
     });
     list(d.updates).forEach((u) => {
       if (!isObject(u)) { errs.push('an update is not an object'); return; }
-      const where = `the update of ${text(u.date)} "${text(u.summary).slice(0, 40)}"`;
-      if (!isValidDate(text(u.date))) errs.push(`${where} has an invalid date`);
+      const start = stepStart(u);
+      const where = `the update of ${start} "${text(u.summary).slice(0, 40)}"`;
+      if (!isValidDate(start)) errs.push(`${where} has an invalid start date`);
+      if (u.end !== undefined && u.end !== null && !(isValidDate(text(u.end)) && text(u.end) >= start)) errs.push(`${where} has an invalid end date`);
       if (!itemIds.has(u.workItem)) errs.push(`${where} refers to an unknown work item`);
       if (!ITEM_STATUSES.includes(u.status)) errs.push(`${where} has an unknown status`);
       if (!text(u.summary)) errs.push(`${where} has an empty summary`);
@@ -562,13 +588,14 @@
     addUpdate: (i, u) => saveProject(i.project.id, (d) => {
       findItem(d, i.id);
       d.updates = list(d.updates);
+      closePreviousStep(d.updates, i.id, u.start);
       d.updates.push(u);
       return d;
     }, `Update on "${i.title}": ${u.summary.slice(0, 60)} (dashboard)`),
     editUpdate: (old, u) => saveProject(old.project.id, (d) => {
       d.updates[findUpdateIndex(d, old.raw)] = u;
       return d;
-    }, `Edit update of ${u.date} on "${old.item.title}" (dashboard)`),
+    }, `Edit update of ${u.start} on "${old.item.title}" (dashboard)`),
     deleteUpdate: (old) => saveProject(old.project.id, (d) => {
       d.updates.splice(findUpdateIndex(d, old.raw), 1);
       return d;
@@ -800,15 +827,16 @@
   }
 
   function activityPanel(p) {
-    const rows = p.items.filter((i) => i.timeline.length);
+    const rows = p.subprojects.flatMap((sub) => sub.items).filter((i) => i.timeline.length);
     if (!rows.length) return '';
     const today = todayIso();
+    const stepEnd = (u) => u.end || (u.start > today ? u.start : today); // running steps reach today
     const first = Math.min(...rows.map((i) => dayNumber(i.start)));
-    const lastDay = Math.max(dayNumber(today), ...p.updates.map((u) => dayNumber(u.date)));
+    const lastDay = Math.max(dayNumber(today), ...p.updates.map((u) => dayNumber(stepEnd(u))));
     const span = Math.max(lastDay - first, 30);
     const from = first - span * 0.03;
     const to = first + span * 1.03;
-    const pos = (iso) => (((dayNumber(iso) - from) / (to - from)) * 100).toFixed(2);
+    const pos = (iso) => ((dayNumber(iso) - from) / (to - from)) * 100;
     // month ticks: one label every 1, 2, 3 or 6 months so that there are at most ~8 labels
     const months = span / 30.44;
     const step = months <= 8 ? 1 : months <= 16 ? 2 : months <= 30 ? 3 : 6;
@@ -827,22 +855,23 @@
       m += 1;
       if (m > 11) { m = 0; y += 1; }
     }
-    const todayLine = `<span class="tl-today" style="left:${pos(today)}%"></span>`;
-    const rowsHtml = p.subprojects.flatMap((s) => s.items).filter((i) => i.timeline.length).map((i) => {
-      const startPos = Number(pos(i.start));
-      const endPos = Number(pos(DONE.includes(i.status) ? i.last : today));
+    const todayLine = `<span class="tl-today" style="left:${pos(today).toFixed(2)}%"></span>`;
+    const rowsHtml = rows.map((i) => {
       const chronological = i.timeline.slice().reverse();
-      const dots = chronological.map((u, k) => {
-        const tip = `${formatDate(u.date)} · ${u.status}${u.progress !== null ? ` · ${u.progress}%` : ''}${u.by ? ` · ${u.by}` : ''}\n${u.summary}`;
-        return `<span class="tl-dot${k === chronological.length - 1 ? ' last' : ''}" style="left:${pos(u.date)}%;--c:${STATUS_COLOR[statusKey(u.status)]}" title="${esc(tip)}"></span>`;
+      const steps = chronological.map((u, k) => {
+        const left = pos(u.start);
+        const width = Math.max(pos(stepEnd(u)) - left, 0.7);
+        const tip = `${stepRange(u)} · ${u.status}${u.progress !== null ? ` · ${u.progress}%` : ''}${u.by ? ` · ${u.by}` : ''}\n${u.summary}`;
+        const color = STATUS_COLOR[statusKey(u.status)];
+        return `<span class="tl-seg${u.end ? '' : ' open'}" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%;--c:${color}" title="${esc(tip)}"></span>`
+          + `<span class="tl-dot${k === chronological.length - 1 ? ' last' : ''}" style="left:${left.toFixed(2)}%;--c:${color}" title="${esc(tip)}"></span>`;
       }).join('');
       return `<div class="tl-row"><a class="tl-label" href="${itemHref(p.id, i.id)}" title="${esc(i.title)}">${esc(i.title)}</a>
-        <div class="tl-track" role="img" aria-label="${esc(`${i.title}: ${plural(i.timeline.length, 'update')} from ${formatDate(i.start)} to ${formatDate(i.last)}`)}">
-        ${todayLine}<span class="tl-span" style="left:${startPos}%;width:${Math.max(endPos - startPos, 0.6).toFixed(2)}%;--c:${STATUS_COLOR[statusKey(i.status)]}"></span>${dots}</div></div>`;
+        <div class="tl-track" role="img" aria-label="${esc(`${i.title}: ${plural(i.timeline.length, 'step')} from ${formatDate(i.start)}`)}">${todayLine}${steps}</div></div>`;
     }).join('');
     const legend = ITEM_STATUSES.map((s) => `<span><i style="background:${STATUS_COLOR[s]}"></i>${esc(s)}</span>`).join('');
     return `<section class="panel activity" aria-labelledby="activityTitle">
-      <div class="panel-head"><h3 id="activityTitle">Activity</h3><span class="muted">Each dot is an update (point at it to read it) · the thin vertical line is today</span></div>
+      <div class="panel-head"><h3 id="activityTitle">Activity</h3><span class="muted">Each bar is a step, from its start to its end (point at it to read it) · the thin vertical line is today</span></div>
       <div class="tl"><div class="tl-row tl-axis-row"><span></span><div class="tl-axis">${ticks.join('')}${todayLine}</div></div>${rowsHtml}</div>
       <div class="legend-inline">${legend}</div></section>`;
   }
@@ -878,7 +907,7 @@
     const meta = [
       i.people ? esc(i.people) : '',
       i.start ? `started ${esc(formatDate(i.start))}` : 'not started yet',
-      i.end ? `completed ${esc(formatDate(i.end))}` : (i.last && i.last !== i.start ? `last update ${esc(formatDate(i.last))}` : '')
+      i.end ? `finished ${esc(formatDate(i.end))}` : (i.timeline.length ? `current step since ${esc(formatDate(i.timeline[0].start))}` : '')
     ].filter(Boolean).join(' · ');
     const toggleLabel = `${open ? 'Hide' : 'Show'} ${plural(i.timeline.length, 'update')}${i.description ? ' and description' : ''}`;
     return `<article class="item-row${open ? ' open' : ''}" id="${esc(itemDomId(i))}" data-key="${esc(key)}"${matchesFilter(i) ? '' : ' hidden'}>
@@ -905,7 +934,7 @@
   }
 
   function updateEntry(u) {
-    return `<div class="entry${state.canEdit ? ' editable' : ''}">${actionButtons('update', u.uid, `update of ${formatDate(u.date)}`)}<div class="entry-head"><strong><time datetime="${esc(u.date)}">${esc(formatDate(u.date))}</time></strong>${badge(u.status)}
+    return `<div class="entry${state.canEdit ? ' editable' : ''}">${actionButtons('update', u.uid, `update of ${formatDate(u.date)}`)}<div class="entry-head"><strong><time datetime="${esc(u.start)}">${esc(stepRange(u))}</time></strong>${badge(u.status)}
       ${u.by ? `<span class="muted">· ${esc(u.by)}</span>` : ''}${u.progress !== null ? `<span class="muted">· ${esc(u.progress)}%</span>` : ''}</div>
       ${u.summary ? `<p>${rich(u.summary)}</p>` : ''}${u.notes ? `<p class="notes"><strong>Notes:</strong> ${rich(u.notes)}</p>` : ''}
       ${u.nextAction ? `<p class="next"><strong>Next action:</strong> ${rich(u.nextAction)}</p>` : ''}</div>`;
@@ -916,7 +945,7 @@
     const shown = state.recentAll ? all : all.slice(0, RECENT_SIZE);
     const entries = shown.map((u) => {
       const meta = [u.by ? `by ${esc(u.by)}` : '', u.progress !== null ? `${esc(u.progress)}%` : ''].filter(Boolean).join(' · ');
-      return `<li><div class="recent-top"><time datetime="${esc(u.date)}">${esc(formatDate(u.date))}</time>${badge(u.status)}</div>
+      return `<li><div class="recent-top"><time datetime="${esc(u.start)}">${esc(stepRange(u))}</time>${badge(u.status)}</div>
         <a class="recent-item" href="${itemHref(p.id, u.item.id)}">${esc(u.item.title)}</a>
         <p>${rich(u.summary)}</p>${meta ? `<div class="recent-meta">${meta}</div>` : ''}</li>`;
     }).join('');
@@ -1056,7 +1085,8 @@
     $('updateContext').textContent = project ? project.name : `${item.project.name} › ${item.sub.name} › ${item.title}`;
     $('updateSubmit').textContent = update ? 'Save changes' : 'Save update';
     if (update) {
-      f.date.value = update.date;
+      f.start.value = update.start;
+      f.end.value = update.end || '';
       f.status.value = ITEM_STATUSES.includes(update.status) ? update.status : 'In progress';
       f.summary.value = update.summary;
       f.progress.value = update.progress === null ? '' : update.progress;
@@ -1065,7 +1095,8 @@
       f.notes.value = update.notes;
       f.progress.placeholder = 'Optional';
     } else {
-      f.date.value = todayIso();
+      f.start.value = todayIso();
+      f.end.value = '';
       setUpdateDefaults(item);
       try { f.by.value = localStorage.getItem(BY_KEY) || ''; } catch (err) { /* storage unavailable */ }
     }
@@ -1080,11 +1111,15 @@
     const item = dialogProject ? dialogProject.itemsById.get($('fItem').value) : dialogItem;
     if (!item) return;
     const u = {
-      date: f.date.value, workItem: item.id, by: f.by.value.trim(), status: f.status.value,
+      start: f.start.value, end: f.end.value || null, workItem: item.id, by: f.by.value.trim(), status: f.status.value,
       progress: f.progress.value.trim() === '' ? null : Number(f.progress.value),
       summary: f.summary.value.trim(), nextAction: f.nextAction.value.trim(), notes: f.notes.value.trim()
     };
-    if (!isValidDate(u.date)) { f.date.setCustomValidity('Choose a valid date.'); f.date.reportValidity(); f.date.setCustomValidity(''); return; }
+    if (!isValidDate(u.start)) { f.start.setCustomValidity('Choose a valid start date.'); f.start.reportValidity(); f.start.setCustomValidity(''); return; }
+    if (u.end !== null && (!isValidDate(u.end) || u.end < u.start)) {
+      f.end.setCustomValidity('The end cannot be before the start.'); f.end.reportValidity(); f.end.setCustomValidity(''); return;
+    }
+    if (u.end === null && DONE.includes(u.status)) u.end = u.start; // completed step without an end: reference date, to correct later
     if (!requireText(form, 'summary', 'Describe the update.')) return;
     if (u.progress !== null && !(Number.isFinite(u.progress) && u.progress >= 0 && u.progress <= 100)) {
       f.progress.setCustomValidity('Use a number from 0 to 100.'); f.progress.reportValidity(); f.progress.setCustomValidity(''); return;
