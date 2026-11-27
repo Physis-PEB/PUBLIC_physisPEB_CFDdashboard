@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CFD Projects · Physis PEB</title>
+  <meta name="description" content="Team dashboard of the CFD simulation work of the Physis PEB Performances Department (team members only).">
+  <!-- Team-internal page: ask search engines not to list it. -->
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#101115">
+  <link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/css/style.css">
+  <script src="config.js"></script>
+  <script src="assets/js/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="header-copy">
+        <div class="eyebrow">Physis PEB | Performances Department</div>
+        <h1>CFD Projects</h1>
+        <p class="lede">Shared log of our CFD simulation work: what is running, what is done and what comes next.</p>
+        <p class="header-meta" id="headerMeta" aria-live="polite"></p>
+      </div>
+      <img class="brand-logo" src="assets/img/physis-logo.svg" alt="Physis PEB logo" width="118" height="118">
+    </div>
+  </header>
+
+  <main id="main">
+    <div id="alerts"></div>
+    <p class="loading" id="loading">Loading…</p>
+
+    <section class="panel connect" id="connectPanel" hidden aria-labelledby="connectTitle">
+      <h2 id="connectTitle">Team members only</h2>
+      <p>This page is public, but the project data is not: it is stored in the private GitHub repository
+        <code id="repoName"></code> and appears here only after you connect with your GitHub access token.</p>
+      <form id="connectForm" class="connect-form">
+        <div>
+          <label for="tokenInput">Your GitHub access token</label>
+          <input id="tokenInput" type="password" autocomplete="off" spellcheck="false" required placeholder="github_pat_… or ghp_…">
+        </div>
+        <label class="check"><input type="checkbox" id="rememberToken" checked> Remember me on this device (only on your own computer or phone)</label>
+        <div><button type="submit">Connect</button></div>
+        <p class="connect-error" id="connectError" role="alert"></p>
+      </form>
+      <details class="connect-help" open>
+        <summary>How do I get a token? (once, about 2 minutes)</summary>
+        <ol>
+          <li>On GitHub open <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token</a>.</li>
+          <li>Give it a name (e.g. <em>CFD dashboard</em>) and an expiration, for example one year. When it expires, create a new one.</li>
+          <li><strong>Resource owner:</strong> the owner of the data repository. <strong>Repository access:</strong> <em>Only select repositories</em>, then choose the data repository.</li>
+          <li><strong>Permissions:</strong> give <em>Contents</em> the access <em>Read and write</em>.</li>
+          <li>Generate the token, copy it and paste it above.</li>
+        </ol>
+        <p class="muted">If the data repository belongs to another person's personal account, GitHub does not let fine-grained tokens reach it.
+          In that case create a <a href="https://github.com/settings/tokens/new" target="_blank" rel="noopener">classic token</a> with the <em>repo</em> scope instead.
+          Your token stays in this browser and is sent only to GitHub. You can cancel it at any time in your GitHub settings.</p>
+      </details>
+    </section>
+
+    <div id="dashboard" hidden>
+      <section class="panel" aria-labelledby="overviewTitle">
+        <h2 id="overviewTitle" class="visually-hidden">Overview</h2>
+        <div class="overview-summary">
+          <div class="status-distribution">
+            <div class="status-ring" id="statusRing" role="img" aria-label="Work items by status">
+              <div class="status-ring-core"><strong id="statTotal">0</strong><span>work items</span></div>
+            </div>
+            <ul class="status-legend" id="statusLegend"></ul>
+          </div>
+          <div class="summary-metrics">
+            <div class="summary-metric completed"><strong id="statDone">0</strong><span>Completed + Extended</span></div>
+            <div class="summary-metric blocked"><strong id="statBlocked">0</strong><span>Blocked</span></div>
+            <div class="summary-metric active"><strong id="statActive">0</strong><span>Active work items</span></div>
+          </div>
+        </div>
+        <div class="active-work-section">
+          <div class="panel-head"><h3>Active work progress</h3></div>
+          <div id="activeHeading" class="active-progress-heading" hidden>
+            <span>Work item</span>
+            <div class="scale-row" aria-hidden="true"><span>0%</span><span>25%</span><span>50%</span><span>75%</span><span>100%</span></div>
+            <span>Status</span><span>Progress</span>
+          </div>
+          <div id="activeList" class="active-progress-list"></div>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="feedTitle">
+        <div class="panel-head"><h2 id="feedTitle">Latest updates</h2></div>
+        <ol class="feed" id="feed"></ol>
+        <button type="button" class="secondary small feed-more" id="feedMore" hidden>Show all updates</button>
+      </section>
+
+      <div class="section-title">
+        <h2>Projects</h2>
+        <label class="visually-hidden" for="projectFilter">Show project</label>
+        <select id="projectFilter"><option value="">All projects</option></select>
+      </div>
+      <div id="addProject"></div>
+      <div id="projects"></div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <p>Physis PEB · Performances Department · CFD Projects</p>
+      <p id="account"></p>
+    </div>
+  </footer>
+
+  <dialog id="updateDialog" aria-labelledby="updateDialogTitle">
+    <form id="updateForm">
+      <div class="dialog-head">
+        <div>
+          <h2 id="updateDialogTitle">Log an update</h2>
+          <div class="muted" id="updateContext"></div>
+        </div>
+        <button type="button" class="secondary dialog-close" data-close aria-label="Close">×</button>
+      </div>
+      <div class="grid form-box">
+        <div><label for="fDate">Date *</label><input id="fDate" name="date" type="date" required></div>
+        <div>
+          <label for="fStatus">Status *</label>
+          <select id="fStatus" name="status" required>
+            <option>To do</option>
+            <option>In progress</option>
+            <option>On hold</option>
+            <option>Blocked</option>
+            <option>Completed</option>
+            <option>Extended</option>
+          </select>
+        </div>
+        <div class="full">
+          <label for="fSummary">Update / result *</label>
+          <textarea id="fSummary" name="summary" required maxlength="3000" placeholder="What did you do? What result, decision or issue came up?"></textarea>
+        </div>
+        <div><label for="fProgress">Progress (%)</label><input id="fProgress" name="progress" type="number" min="0" max="100" step="1" inputmode="numeric" placeholder="Optional"></div>
+        <div><label for="fBy">By</label><input id="fBy" name="by" maxlength="120" placeholder="Your name" autocomplete="name"></div>
+        <div class="full"><label for="fNext">Next action</label><input id="fNext" name="nextAction" maxlength="1000" placeholder="Next concrete step"></div>
+        <div class="full">
+          <label for="fNotes">Notes / decisions / blockers</label>
+          <textarea id="fNotes" name="notes" maxlength="3000" placeholder="Optional. Links (https://…) become clickable."></textarea>
+        </div>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="secondary" data-close>Cancel</button>
+        <button type="submit" id="updateSubmit">Save update</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="editDialog" aria-labelledby="editTitle">
+    <form id="editForm">
+      <div class="dialog-head">
+        <h2 id="editTitle">Edit</h2>
+        <button type="button" class="secondary dialog-close" data-close aria-label="Close">×</button>
+      </div>
+      <div class="grid form-box" id="editFields"></div>
+      <div class="dialog-actions">
+        <button type="button" class="secondary" data-close>Cancel</button>
+        <button type="submit">Save changes</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>
