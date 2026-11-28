@@ -19,6 +19,12 @@ view-access.js        view-only access for other departments (generated from the
 .nojekyll             tells GitHub Pages to publish the files as they are
 ```
 
+## Publishing a change
+
+GitHub Pages lets browsers keep the files for up to 10 minutes. After changing `assets/css/style.css` or
+`assets/js/app.js`, also change the version (`?v=…`) in the `<script>`/`<link>` lines of `index.html`, so that
+browsers load the new files together instead of mixing a new page with an old script.
+
 ## Publish it (once)
 
 **Settings → Pages → Build and deployment → Source: Deploy from a branch**, then choose branch `main` and folder

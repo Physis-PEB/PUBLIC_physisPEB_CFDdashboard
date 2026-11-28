@@ -208,8 +208,8 @@
       if (err.status === 409) return 'Someone else changed the same file at the same moment. Please try again.';
       return `GitHub answered: ${err.message}`;
     }
-    if (err instanceof TypeError) return 'Could not reach GitHub. Check your internet connection and try again.';
-    return err && err.message ? err.message : String(err);
+    // not GitHub, not the data: an error of the page itself (e.g. a browser that mixed old and new files)
+    return `The page ran into an unexpected error (${err && err.message ? err.message : String(err)}). Reload it with Ctrl+Shift+R; if it happens again, tell the CFD team.`;
   }
 
   /* ---------- GitHub API ---------- */
@@ -224,9 +224,14 @@
   async function apiWith(token, method, path, body) {
     const headers = { Accept: 'application/vnd.github+json', Authorization: 'Bearer ' + token };
     if (body) headers['Content-Type'] = 'application/json';
-    const response = await fetch(CONFIG.apiBase.replace(/\/+$/, '') + path, {
-      method, headers, cache: 'no-store', body: body ? JSON.stringify(body) : undefined
-    });
+    let response;
+    try {
+      response = await fetch(CONFIG.apiBase.replace(/\/+$/, '') + path, {
+        method, headers, cache: 'no-store', body: body ? JSON.stringify(body) : undefined
+      });
+    } catch (err) {
+      throw new ApiError(0, 'Could not reach GitHub. Check your internet connection and try again.');
+    }
     let data = null;
     try { data = await response.json(); } catch (err) { data = null; }
     if (!response.ok) throw new ApiError(response.status, (data && data.message) || `HTTP ${response.status}`);
@@ -1420,8 +1425,8 @@
       onRouteChange();
     } catch (err) {
       renderAccount();
-      $('alerts').innerHTML = `<div class="alert error" role="alert"><h2>The project data could not be loaded</h2><p>${esc(errorText(err))}</p>
-        ${viewer ? '' : `<p>The data must be in <code>${esc(SITE_PATH)}</code> and <code>data/projects/</code> of ${esc(CONFIG.dataRepository)} (branch ${esc(CONFIG.branch)}).</p>`}</div>`;
+      $('alerts').innerHTML = `<div class="alert error" role="alert"><h2>${err instanceof ApiError ? 'The project data could not be loaded' : 'The page could not be shown'}</h2><p>${esc(errorText(err))}</p>
+        ${viewer || !(err instanceof ApiError) ? '' : `<p>The data must be in <code>${esc(SITE_PATH)}</code> and <code>data/projects/</code> of ${esc(CONFIG.dataRepository)} (branch ${esc(CONFIG.branch)}).</p>`}</div>`;
     }
   }
   async function onViewSubmit(event) {
