@@ -12,10 +12,10 @@
   <link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml">
   <!-- ?v= = version of the page. Browsers keep these files for up to 10 minutes: after changing style.css or app.js,
        change the version here too, so that a browser never mixes a new page with an old script or style. -->
-  <link rel="stylesheet" href="assets/css/style.css?v=2026-11-28.2">
-  <script src="config.js?v=2026-11-28.2"></script>
+  <link rel="stylesheet" href="assets/css/style.css?v=2026-11-28.3">
+  <script src="config.js?v=2026-11-28.3"></script>
   <script src="view-access.js"></script>
-  <script src="assets/js/app.js?v=2026-11-28.2" defer></script>
+  <script src="assets/js/app.js?v=2026-11-28.3" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -118,6 +118,11 @@
 
         <div class="section-title"><h2>Projects</h2><span id="projectsActions"></span></div>
         <div class="project-grid" id="projectGrid"></div>
+
+        <section id="boardSection" aria-labelledby="boardTitle" hidden>
+          <div class="section-title"><h2 id="boardTitle">Noticeboard</h2></div>
+          <div class="board" id="board"></div>
+        </section>
       </div>
 
       <div id="projectView" hidden></div>

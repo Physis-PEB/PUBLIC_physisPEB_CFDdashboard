@@ -1,7 +1,8 @@
 /* Physis PEB · CFD Projects: team dashboard (published with GitHub Pages)
 
    This page contains NO project data. After a team member connects with their GitHub access token, it
-   reads data/site.json and data/projects/<id>.json from the PRIVATE data repository named in config.js,
+   reads data/site.json, data/projects/<id>.json and data/board.json (noticeboard) from the PRIVATE data
+   repository named in config.js,
    through the GitHub REST API, and saves every change there as a normal commit made by that member.
    The token is kept only in the member's browser and is sent only to GitHub.
 
@@ -12,7 +13,8 @@
    generate view-access.js from the "View-only access" dialog (footer), which refuses tokens that can write.
 
    Views (the part of the address after #):
-     #/                         home: status overview, "needs attention", active work, one card per project
+     #/                         home: status overview, "needs attention", active work, one card per project,
+                                noticeboard (CFDHub cluster / meetings / news)
      #/project/<id>             one project: progress, activity timeline, work items, recent updates
      #/project/<id>/<itemId>    same, opened on one work item
 
@@ -64,6 +66,8 @@
   const VIEW_MIN_PASSWORD = 10;
   const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
   const SITE_PATH = 'data/site.json';
+  const BOARD_PATH = 'data/board.json';  // noticeboard; created by the first note
+  const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
   const BASE_TITLE = 'CFD Projects · Physis PEB';
   const projectPath = (id) => `data/projects/${id}.json`;
 
@@ -71,6 +75,9 @@
     token: '', login: '', canEdit: false,
     viewer: false,            // signed in with the view-only password
     site: null,               // { data, sha } of data/site.json
+    board: null,              // { data, sha } of data/board.json ({ notes: [] } while the file does not exist)
+    notes: [], notesById: new Map(),
+    boardPast: new Set(),     // noticeboard sections whose past notes are shown
     files: new Map(),         // project id -> { data, sha }
     loadProblems: [], problems: [],
     projects: [], items: [], updates: [],
@@ -185,6 +192,15 @@
   const ICON_EDIT = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg>';
   const ICON_DELETE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6m4-6v6M5 7l1 14h12l1-14M9 7V4h6v3"/></svg>';
   const ICON_PLUS = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
+  const ICON_CALENDAR = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>';
+  // Keep the ids in sync with tools/validate_data.py in the data repository
+  const BOARD_SECTIONS = [
+    { id: 'cluster', name: 'CFDHub cluster', noun: 'note', empty: 'How to use the cluster: queues, modules, paths, rules.',
+      icon: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01M11 7.5h6M11 16.5h6"/></svg>' },
+    { id: 'meetings', name: 'Meetings', noun: 'meeting', empty: 'Next meetings, reviews and deadlines.', icon: ICON_CALENDAR },
+    { id: 'news', name: 'News', noun: 'news item', empty: 'Important news about our work.',
+      icon: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10v4a1 1 0 0 0 1 1h3l6 4V5L7 9H4a1 1 0 0 0-1 1Z"/><path d="M17 9a4 4 0 0 1 0 6M19.5 6.5a8 8 0 0 1 0 11"/></svg>' }
+  ];
 
   /* ---------- errors ---------- */
   class ApiError extends Error { constructor(status, message) { super(message); this.status = status; } }
@@ -339,10 +355,12 @@
   }
 
   async function loadAll() {
+    const boardRead = readJson(BOARD_PATH).then((value) => ({ value }), (error) => ({ error }));
     const site = await readJson(SITE_PATH);
     state.site = site;
     const ids = siteProjectIds(false);
     const results = await Promise.allSettled(ids.map((id) => readJson(projectPath(id))));
+    const board = await boardRead;
     const files = new Map();
     const loadProblems = [];
     results.forEach((result, index) => {
@@ -353,6 +371,14 @@
       else if (err instanceof ApiError && !err.status) loadProblems.push({ file, message: err.message.startsWith(file + ' ') ? err.message.slice(file.length + 1) : err.message });
       else throw err;
     });
+    if (board.error) {
+      const err = board.error;
+      if (!(err instanceof ApiError) || err.status !== 404) {
+        if (err instanceof ApiError && !err.status) loadProblems.push({ file: BOARD_PATH, message: err.message.startsWith(BOARD_PATH + ' ') ? err.message.slice(BOARD_PATH.length + 1) : err.message });
+        else throw err;
+      }
+    }
+    state.board = board.value || { data: { notes: [] }, sha: '' }; // no file yet: an empty noticeboard
     state.files = files;
     state.loadProblems = loadProblems;
     rebuild();
@@ -371,6 +397,33 @@
       state.projectsById.set(id, project);
       state.items.push(...project.items);
       state.updates.push(...project.updates);
+    });
+    normalizeBoard();
+  }
+
+  function normalizeBoard() {
+    state.notes = []; state.notesById = new Map();
+    if (!state.board) return; // signed out
+    const raw = state.board.data;
+    if (!isObject(raw) || !Array.isArray(raw.notes)) { problem(BOARD_PATH, 'the file must look like { "notes": [ ... ] }.'); return; }
+    raw.notes.forEach((n, index) => {
+      const where = `note #${index + 1}`;
+      if (!isObject(n)) { problem(BOARD_PATH, `${where} is not an object { ... } and was skipped.`); return; }
+      const section = BOARD_SECTIONS.find((sec) => sec.id === n.section);
+      if (!section) { problem(BOARD_PATH, `${where}: "section" ${JSON.stringify(n.section)} must be one of: ${BOARD_SECTIONS.map((sec) => sec.id).join(', ')}. The note was skipped.`); return; }
+      let id = text(n.id);
+      if (!id || state.notesById.has(id)) { problem(BOARD_PATH, `${where} needs a unique "id".`); id = `note-${index + 1}-${id || 'x'}`; }
+      const date = text(n.date);
+      if (date && !isValidDate(date)) problem(BOARD_PATH, `${where}: "date" ${JSON.stringify(n.date)} must look like "2026-11-27".`);
+      const time = text(n.time);
+      if (time && !TIME_RE.test(time)) problem(BOARD_PATH, `${where}: "time" ${JSON.stringify(n.time)} must look like "09:30".`);
+      const note = {
+        id, index, raw: n, section: section.id, title: text(n.title) || '(untitled note)', text: text(n.text),
+        date: isValidDate(date) ? date : '', time: isValidDate(date) && TIME_RE.test(time) ? time : '',
+        pinned: n.pinned === true, posted: isValidDate(text(n.posted)) ? text(n.posted) : '', by: text(n.by)
+      };
+      state.notes.push(note);
+      state.notesById.set(id, note);
     });
   }
 
@@ -556,6 +609,24 @@
     });
     return errs;
   }
+  function validateBoardData(d) {
+    if (!isObject(d) || !Array.isArray(d.notes)) return ['the file must look like { "notes": [ ... ] }'];
+    const errs = [];
+    const ids = new Set();
+    d.notes.forEach((n) => {
+      if (!isObject(n)) { errs.push('a note is not an object'); return; }
+      const where = `the note "${text(n.title).slice(0, 40)}"`;
+      if (!SLUG.test(String(n.id))) errs.push(`${where} has an invalid id`);
+      else if (ids.has(n.id)) errs.push(`note id "${n.id}" is used twice`);
+      else ids.add(n.id);
+      if (!BOARD_SECTIONS.some((sec) => sec.id === n.section)) errs.push(`${where} has an unknown section`);
+      if (!text(n.title)) errs.push('a note has no title');
+      if (n.date !== undefined && n.date !== null && !isValidDate(n.date)) errs.push(`${where} has an invalid date`);
+      if (n.time !== undefined && n.time !== null && !TIME_RE.test(String(n.time))) errs.push(`${where} has an invalid time`);
+      if (n.pinned !== undefined && typeof n.pinned !== 'boolean') errs.push(`${where}: "pinned" must be true or false`);
+    });
+    return errs;
+  }
   // errors present after the change and not before it (as a multiset, so unrelated old problems never block a save)
   function newErrors(before, after) {
     const counts = new Map();
@@ -578,9 +649,15 @@
 
   /* ---------- saving ---------- */
   // Re-reads the latest version of the file right before saving, so a teammate's change is never overwritten.
-  async function saveJson(path, validate, canon, mutate, message) {
+  async function saveJson(path, validate, canon, mutate, message, empty) {
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      const fresh = await readJson(path);
+      let fresh;
+      try {
+        fresh = await readJson(path);
+      } catch (err) {
+        if (!(empty && err instanceof ApiError && err.status === 404)) throw err;
+        fresh = { data: empty(), sha: '' }; // created by this save
+      }
       const before = validate(fresh.data);
       const next = canon(mutate(clone(fresh.data)));
       const added = newErrors(before, validate(next));
@@ -589,7 +666,7 @@
         await writeJson(path, next, fresh.sha, message);
         return;
       } catch (err) {
-        if (err instanceof ApiError && err.status === 409) continue; // the file changed meanwhile: retry on the new version
+        if (err instanceof ApiError && (err.status === 409 || (!fresh.sha && err.status === 422))) continue; // the file changed (or was created) meanwhile: retry on the new version
         throw err;
       }
     }
@@ -597,6 +674,21 @@
   }
   const saveProject = (id, mutate, message) => saveJson(projectPath(id), (d) => validateProjectData(id, d), canonProject, mutate, message);
   const saveSite = (mutate, message) => saveJson(SITE_PATH, validateSiteData, (d) => d, mutate, message);
+  const saveBoard = (mutate, message) => saveJson(BOARD_PATH, validateBoardData, (d) => Object.assign({}, d, { notes: list(d.notes) }), mutate, message, () => ({ notes: [] }));
+  // the note as stored in data/board.json
+  function noteData(f, id, old) {
+    const date = isValidDate(f.date || '') ? f.date : null;
+    return {
+      id, section: f.section, title: f.title, text: f.text || '', date, time: date && TIME_RE.test(f.time || '') ? f.time : null,
+      pinned: f.pinned === 'on', posted: old && isValidDate(old.posted || '') ? old.posted : todayIso(), by: f.by || ''
+    };
+  }
+  function findNoteIndex(d, note) {
+    const target = JSON.stringify(note.raw);
+    const index = list(d.notes).findIndex((x) => isObject(x) && (note.raw.id ? x.id === note.raw.id : JSON.stringify(x) === target));
+    if (index < 0) throw gone('note');
+    return index;
+  }
 
   function gone(what) { return new UserError(`This ${what} no longer exists: someone may have just changed it. The page has been refreshed.`); }
   function findSub(d, subId) {
@@ -692,7 +784,21 @@
     deleteUpdate: (old) => saveProject(old.project.id, (d) => {
       d.updates.splice(findUpdateIndex(d, old.raw), 1);
       return d;
-    }, `Delete update of ${old.date} on "${old.item.title}" (dashboard)`)
+    }, `Delete update of ${old.date} on "${old.item.title}" (dashboard)`),
+    addNote: (f) => saveBoard((d) => {
+      d.notes = list(d.notes);
+      d.notes.push(noteData(f, uniqueId(f.title, new Set(d.notes.filter(isObject).map((n) => n.id)))));
+      return d;
+    }, `Noticeboard: post "${f.title}" (dashboard)`),
+    editNote: (note, f) => saveBoard((d) => {
+      const index = findNoteIndex(d, note);
+      d.notes[index] = noteData(f, d.notes[index].id || uniqueId(f.title, new Set(d.notes.filter(isObject).map((n) => n.id))), d.notes[index]);
+      return d;
+    }, `Noticeboard: edit "${f.title}" (dashboard)`),
+    deleteNote: (note) => saveBoard((d) => {
+      d.notes.splice(findNoteIndex(d, note), 1);
+      return d;
+    }, `Noticeboard: delete "${note.title}" (dashboard)`)
   };
 
   async function runSave(button, work, success) {
@@ -799,6 +905,7 @@
       document.title = BASE_TITLE;
       renderOverview();
       renderProjectGrid();
+      renderBoard();
       $('projectView').innerHTML = '';
     }
   }
@@ -817,7 +924,7 @@
     state.editMode = on;
     try { localStorage.setItem(EDIT_KEY, on ? '1' : '0'); } catch (err) { /* storage unavailable */ }
     render();
-    if (on) toast('Edit mode: you can now add, rename and delete projects, subprojects, work items and updates.', 'ok');
+    if (on) toast('Edit mode: you can now add, rename and delete projects, subprojects, work items, updates and notes.', 'ok');
   }
 
   // Pink-to-green gradient bar with quarter marks: the home page and the overall bar at the top of a project.
@@ -951,6 +1058,56 @@
     $('projectsActions').innerHTML = editing() ? `<button type="button" class="secondary small" data-create="project">${ICON_PLUS}New project</button>` : '';
     $('projectGrid').innerHTML = state.projects.map(projectTile).join('')
       || `<div class="panel empty">No projects yet.${state.canEdit ? ' Switch on “Edit mode” (top right), then use “New project”.' : ''}</div>`;
+  }
+
+  /* ---------- rendering: noticeboard ---------- */
+  // pinned first, then notes with a date (soonest first), then the others (newest first)
+  function noteOrder(a, b) {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    if (Boolean(a.date) !== Boolean(b.date)) return a.date ? -1 : 1;
+    const whenA = a.date + a.time;
+    const whenB = b.date + b.time;
+    if (whenA !== whenB) return whenA < whenB ? -1 : 1;
+    if (a.posted !== b.posted) return a.posted > b.posted ? -1 : 1;
+    return b.index - a.index;
+  }
+  function renderBoard() {
+    const team = canUseEditMode();
+    // view-only visitors do not see an empty noticeboard
+    $('boardSection').hidden = !team && !state.notes.length;
+    if ($('boardSection').hidden) { $('board').innerHTML = ''; return; }
+    const today = todayIso();
+    $('board').innerHTML = BOARD_SECTIONS.map((sec) => {
+      const notes = state.notes.filter((n) => n.section === sec.id);
+      const past = notes.filter((n) => n.date && n.date < today).sort((a, b) => (a.date + a.time > b.date + b.time ? -1 : 1));
+      const current = notes.filter((n) => !(n.date && n.date < today)).sort(noteOrder);
+      const open = state.boardPast.has(sec.id);
+      return `<section class="board-col" aria-labelledby="board-${sec.id}">
+        <div class="board-head">${sec.icon}<h3 id="board-${sec.id}">${esc(sec.name)}</h3>${current.length ? `<span class="count">${current.length}</span>` : ''}
+          ${team ? `<button type="button" class="secondary small board-add" data-create="note" data-section="${sec.id}" title="Post a note in ${esc(sec.name)}">${ICON_PLUS}Add</button>` : ''}</div>
+        ${current.length ? current.map(noteCard).join('') : `<p class="empty-note board-empty">${esc(sec.empty)}</p>`}
+        ${past.length ? `<button type="button" class="toggle board-past" data-board-past="${sec.id}" aria-expanded="${open}">${esc(plural(past.length, 'past ' + sec.noun))}</button>
+          <div class="board-past-list"${open ? '' : ' hidden'}>${past.map(noteCard).join('')}</div>` : ''}
+      </section>`;
+    }).join('');
+  }
+  function noteCard(n) {
+    const today = todayIso();
+    let when = '';
+    if (n.date) {
+      const days = dayNumber(n.date) - dayNumber(today);
+      const soon = days === 0 ? 'Today' : days === 1 ? 'Tomorrow' : days > 1 && days < 7 ? `In ${days} days` : '';
+      const weekday = new Date(dayNumber(n.date) * 86400000).toLocaleDateString('en-GB', { weekday: 'short', timeZone: 'UTC' });
+      when = `<div class="note-when${days === 0 || days === 1 ? ' soon' : ''}">${ICON_CALENDAR}<time datetime="${esc(n.date)}${n.time ? 'T' + esc(n.time) : ''}">${esc(weekday)} ${esc(formatDate(n.date))}${n.time ? ` · ${esc(n.time)}` : ''}</time>${soon ? `<b>${soon}</b>` : ''}</div>`;
+    }
+    const long = n.text.length > 420 || n.text.split('\n').length > 8;
+    const foot = [n.by, n.posted ? `posted ${formatDate(n.posted)}` : ''].filter(Boolean).map(esc).join(' · ');
+    return `<article class="note-card${n.pinned ? ' pinned' : ''}${n.date && n.date < today ? ' past' : ''}">
+      <div class="note-head"><h4>${esc(n.title)}</h4>${n.pinned ? '<span class="note-pin">Pinned</span>' : ''}${actionButtons('note', n.id, 'note ' + n.title)}</div>
+      ${when}
+      ${n.text ? `<div class="note-text${long ? ' clamp' : ''}">${rich(n.text)}</div>${long ? '<button type="button" class="linklike more-link" data-more aria-expanded="false">more</button>' : ''}` : ''}
+      ${foot ? `<div class="note-foot">${foot}</div>` : ''}
+    </article>`;
   }
 
   // One update in the project's "Recent updates".
@@ -1166,6 +1323,24 @@
     + field('assignedTo', 'Assigned to', i.assignedTo, { max: 120, placeholder: 'Name(s)' })
     + area('description', 'Description', i.description, { max: 2000, placeholder: 'Question to answer, case to simulate, or expected result' });
 
+  function noteFields(n, sectionId) {
+    const section = n ? n.section : (sectionId || BOARD_SECTIONS[0].id);
+    const chips = BOARD_SECTIONS.map((sec, i) => `<label class="chip" style="--c:var(--pink)"><input type="radio" name="section" value="${sec.id}"${sec.id === section ? ' checked' : ''}${i === 0 ? ' required' : ''}><span>${esc(sec.name)}</span></label>`).join('');
+    let by = n ? n.by : '';
+    if (!n) { try { by = localStorage.getItem(BY_KEY) || ''; } catch (err) { by = ''; } }
+    const id = (k) => `note-${k}-${(fieldSeq += 1)}`;
+    const ids = { text: id('text'), date: id('date'), time: id('time'), by: id('by') };
+    return `<fieldset class="full status-field"><legend>Section *</legend><div class="status-chips">${chips}</div></fieldset>`
+      + field('title', 'Title', n ? n.title : '', { required: true, max: 160, full: true, placeholder: 'e.g. New queue rules on CFDHub · Weekly CFD meeting' })
+      + `<div class="full"><label for="${ids.text}">Text</label><textarea id="${ids.text}" name="text" maxlength="4000" placeholder="Details, links, commands…">${esc(n ? n.text : '')}</textarea>
+        <p class="field-hint hint-after">Line breaks and “- ” lists are kept · \`back-ticks\` mark a path or command (click it on the page to copy) · links become clickable</p></div>`
+      + `<div><label for="${ids.date}">Date <span class="label-note">(meetings, deadlines)</span></label><input id="${ids.date}" name="date" type="date" value="${esc(n ? n.date : '')}"></div>`
+      + `<div><label for="${ids.time}">Time</label><input id="${ids.time}" name="time" type="time" value="${esc(n ? n.time : '')}"></div>`
+      + `<div><label for="${ids.by}">By</label><input id="${ids.by}" name="by" maxlength="120" value="${esc(by)}" placeholder="Your name" autocomplete="name"></div>`
+      + `<div class="pin-field"><label class="check"><input type="checkbox" name="pinned"${n && n.pinned ? ' checked' : ''}> Pin at the top of its column</label></div>`
+      + '<p class="field-hint full">Notes with a date in the past move to “past” automatically. Everyone who can open the dashboard sees the noticeboard, view-only visitors included: never write passwords here.</p>';
+  }
+
   function formValues(form) {
     const values = {};
     new FormData(form).forEach((v, k) => { values[k] = String(v).trim(); });
@@ -1186,6 +1361,7 @@
   function lookup(kind, ref) {
     if (kind === 'project') return state.projectsById.get(ref);
     if (kind === 'update') return state.updatesByUid.get(ref);
+    if (kind === 'note') return state.notesById.get(ref);
     const [pid, id] = String(ref).split('/');
     const p = state.projectsById.get(pid);
     if (!p) return null;
@@ -1194,19 +1370,21 @@
 
   // One dialog to create or edit a project, a subproject or a work item.
   let entity = null; // { kind, mode, target, parent }
-  const KIND_NAME = { project: 'project', subproject: 'subproject', workItem: 'work item' };
+  const KIND_NAME = { project: 'project', subproject: 'subproject', workItem: 'work item', note: 'note' };
   function openEntityDialog(kind, mode, target, parent) {
     entity = { kind, mode, target, parent };
     $('editTitle').textContent = `${mode === 'create' ? 'New' : 'Edit'} ${KIND_NAME[kind]}`;
-    const context = kind === 'subproject' && parent ? `in ${parent.name}`
+    const context = kind === 'note' ? 'Noticeboard'
+      : kind === 'subproject' && parent ? `in ${parent.name}`
       : kind === 'workItem' && parent ? `in ${parent.project.name} › ${parent.name}`
         : kind === 'workItem' && target ? `in ${target.project.name} › ${target.sub.name}`
           : kind === 'subproject' && target ? `in ${target.project.name}` : '';
     $('editContext').textContent = context;
-    $('editFields').innerHTML = kind === 'project' ? projectFields(target || {}) : kind === 'subproject' ? subFields(target || {}) : itemFields(target || {});
-    $('editSubmit').textContent = mode === 'create' ? `Create ${KIND_NAME[kind]}` : 'Save changes';
+    $('editFields').innerHTML = kind === 'note' ? noteFields(target, parent)
+      : kind === 'project' ? projectFields(target || {}) : kind === 'subproject' ? subFields(target || {}) : itemFields(target || {});
+    $('editSubmit').textContent = mode === 'create' ? (kind === 'note' ? 'Post note' : `Create ${KIND_NAME[kind]}`) : 'Save changes';
     $('editDialog').showModal();
-    const first = $('editFields').querySelector('input');
+    const first = $('editFields').querySelector('input:not([type="radio"])');
     if (first) first.focus();
   }
   async function onEntitySubmit(event) {
@@ -1214,12 +1392,19 @@
     const form = event.currentTarget;
     if (!entity || !form.reportValidity()) return;
     const { kind, mode, target, parent } = entity;
-    if (!requireText(form, kind === 'workItem' ? 'title' : 'name', 'Please fill in this field.')) return;
+    const titled = kind === 'workItem' || kind === 'note';
+    if (!requireText(form, titled ? 'title' : 'name', 'Please fill in this field.')) return;
     const f = formValues(form);
-    const name = kind === 'workItem' ? f.title : f.name;
+    const name = titled ? f.title : f.name;
+    if (kind === 'note') {
+      if (f.time && !f.date) { const t = form.elements.time; t.setCustomValidity('Give a date too, or leave the time empty.'); t.reportValidity(); t.setCustomValidity(''); return; }
+      try { if (f.by) localStorage.setItem(BY_KEY, f.by); } catch (err) { /* storage unavailable */ }
+    }
     let createdProject = '';
     let work;
-    if (mode === 'create') {
+    if (kind === 'note') {
+      work = mode === 'create' ? () => act.addNote(f) : () => act.editNote(target, f);
+    } else if (mode === 'create') {
       work = kind === 'project' ? async () => { createdProject = await act.addProject(f); }
         : kind === 'subproject' ? () => act.addSubproject(parent, f)
           : () => act.addWorkItem(parent, f);
@@ -1228,7 +1413,7 @@
         : kind === 'subproject' ? () => act.editSubproject(target, f)
           : () => act.editWorkItem(target, f);
     }
-    const message = mode === 'create' ? `${KIND_NAME[kind][0].toUpperCase()}${KIND_NAME[kind].slice(1)} "${name}" created.` : 'Changes saved.';
+    const message = mode === 'create' ? (kind === 'note' ? `Note "${name}" posted.` : `${KIND_NAME[kind][0].toUpperCase()}${KIND_NAME[kind].slice(1)} "${name}" created.`) : 'Changes saved.';
     if (await runSave($('editSubmit'), work, message)) {
       $('editDialog').close();
       if (createdProject) location.hash = projectHref(createdProject);
@@ -1327,10 +1512,11 @@
       project: `Delete the project "${target.name}"?\nThis also deletes all its subprojects, work items and updates.`,
       subproject: `Delete the subproject "${target.name}"?\nThis also deletes its work items and their updates.`,
       workItem: `Delete the work item "${target.title}"?\nIts update history is deleted too.`,
+      note: `Delete the note "${target.title}" from the noticeboard?`,
       update: `Delete the update of ${formatDate(target.date)}${target.summary ? ` ("${target.summary.slice(0, 60)}")` : ''}?`
     };
     if (!window.confirm(`${questions[kind]}\n\n(It can still be recovered later from the history of the data repository on GitHub.)`)) return;
-    const work = { project: () => act.deleteProject(target), subproject: () => act.deleteSubproject(target), workItem: () => act.deleteWorkItem(target), update: () => act.deleteUpdate(target) }[kind];
+    const work = { project: () => act.deleteProject(target), subproject: () => act.deleteSubproject(target), workItem: () => act.deleteWorkItem(target), update: () => act.deleteUpdate(target), note: () => act.deleteNote(target) }[kind];
     const ok = await runSave(button, work, 'Deleted.');
     if (ok && kind === 'project' && state.route.projectId === target.id) location.hash = '#/';
   }
@@ -1345,12 +1531,12 @@
     $('viewError').textContent = where === 'view' ? (message || '') : '';
   }
   function clearData() {
-    state.site = null; state.files = new Map(); state.loadProblems = [];
+    state.site = null; state.board = null; state.files = new Map(); state.loadProblems = []; state.boardPast = new Set();
     rebuild();
     state.problems = [];
     state.expanded = new Set();
     ['alerts', 'activeList', 'projectGrid', 'projectsActions', 'projectView', 'statusLegend', 'account', 'headerMeta'].forEach((id) => { $(id).innerHTML = ''; });
-    ['attentionList', 'attentionCount', 'crumbs'].forEach((id) => { $(id).innerHTML = ''; });
+    ['attentionList', 'attentionCount', 'crumbs', 'board'].forEach((id) => { $(id).innerHTML = ''; });
     $('statTotal').textContent = '0';
     state.attentionAll = false; state.recentAll = false;
     $('statusRing').style.background = '';
@@ -1533,6 +1719,13 @@
     if (code) { copyText(code.textContent); return; }
     if (t.closest('#editToggle')) { setEditMode(!state.editMode); return; }
     if (t.closest('[data-attention-more]')) { state.attentionAll = !state.attentionAll; renderAttention(); return; }
+    const past = t.closest('[data-board-past]');
+    if (past) {
+      const id = past.dataset.boardPast;
+      if (state.boardPast.has(id)) state.boardPast.delete(id); else state.boardPast.add(id);
+      renderBoard();
+      return;
+    }
     if (t.closest('#signOut')) { signOut(); return; }
     if (t.closest('#viewAccessOpen')) { openViewAccessDialog(); return; }
     if (state.busy && t.closest('[data-create],[data-log],[data-log-project],[data-edit],[data-delete]')) return;
@@ -1540,7 +1733,8 @@
     if (create) {
       const kind = create.dataset.create;
       const p = state.projectsById.get(create.dataset.project);
-      if (kind === 'project') openEntityDialog('project', 'create');
+      if (kind === 'note' && canUseEditMode()) openEntityDialog('note', 'create', null, create.dataset.section);
+      else if (kind === 'project') openEntityDialog('project', 'create');
       else if (kind === 'subproject' && p) openEntityDialog('subproject', 'create', null, p);
       else if (kind === 'workItem' && p && p.subsById.get(create.dataset.sub)) openEntityDialog('workItem', 'create', null, p.subsById.get(create.dataset.sub));
       return;
