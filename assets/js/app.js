@@ -5,6 +5,12 @@
    through the GitHub REST API, and saves every change there as a normal commit made by that member.
    The token is kept only in the member's browser and is sent only to GitHub.
 
+   View-only mode (colleagues of other departments): view-access.js holds a READ-ONLY fine-grained token of the
+   data repository, encrypted with a password (AES-GCM, key from PBKDF2-SHA256). Entering the password decrypts it
+   and opens the dashboard without any editing controls. Changes are impossible because GitHub itself refuses
+   writes with that token; the page also refuses to send any request other than reads in this mode. Team members
+   generate view-access.js from the "View-only access" dialog (footer), which refuses tokens that can write.
+
    Views (the part of the address after #):
      #/                         home: overview of all work + one card per project
      #/project/<id>             one project: progress, activity timeline, work items, recent updates
@@ -24,6 +30,11 @@
   'use strict';
 
   const CONFIG = Object.assign({ dataRepository: '', branch: 'main', apiBase: 'https://api.github.com' }, window.CFD_CONFIG || {});
+  const VIEW_ACCESS = validViewAccess(window.CFD_VIEW_ACCESS) ? window.CFD_VIEW_ACCESS : null;
+  function validViewAccess(v) {
+    return v !== null && typeof v === 'object' && v.version === 1 && Number.isInteger(v.iterations) && v.iterations >= 100000
+      && ['salt', 'iv', 'data'].every((k) => typeof v[k] === 'string' && v[k].length > 0);
+  }
 
   // Keep in sync with tools/validate_data.py in the data repository
   const ITEM_STATUSES = ['To do', 'In progress', 'On hold', 'Blocked', 'Completed', 'Extended'];
@@ -38,7 +49,10 @@
   const ACTIVE = ['To do', 'In progress', 'On hold'];
   const RECENT_SIZE = 6;
   const TOKEN_KEY = 'physis-cfd:token';
+  const VIEW_KEY = 'physis-cfd:view';   // view-only session: { token, stamp } (stamp = which view-access.js it came from)
   const BY_KEY = 'physis-cfd:by';
+  const VIEW_ITERATIONS = 600000;       // PBKDF2 rounds for new view-access.js files
+  const VIEW_MIN_PASSWORD = 10;
   const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
   const SITE_PATH = 'data/site.json';
   const BASE_TITLE = 'CFD Projects · Physis PEB';
@@ -46,6 +60,7 @@
 
   const state = {
     token: '', login: '', canEdit: false,
+    viewer: false,            // signed in with the view-only password
     site: null,               // { data, sha } of data/site.json
     files: new Map(),         // project id -> { data, sha }
     loadProblems: [], problems: [],
@@ -146,6 +161,7 @@
     if (err instanceof UserError) return err.message;
     if (err instanceof ApiError) {
       if (!err.status) return err.message;
+      if (state.viewer && [401, 403, 404].includes(err.status)) return 'View-only access is not working any more (it may have expired or been switched off). Sign out and ask the CFD team.';
       if (err.status === 401) return 'GitHub did not accept your token (mistyped, expired or revoked). Sign out and connect again with a valid token.';
       if (err.status === 403 && /rate limit/i.test(err.message)) return 'GitHub limits how many requests can be made per hour. Wait a few minutes and try again.';
       if (err.status === 403) return `Your token is not allowed to do this. It needs access to ${CONFIG.dataRepository} with the "Contents: Read and write" permission.`;
@@ -161,8 +177,13 @@
   const encodePath = (path) => path.split('/').map(encodeURIComponent).join('/');
   const repoUrl = () => '/repos/' + encodePath(CONFIG.dataRepository);
 
-  async function api(method, path, body) {
-    const headers = { Accept: 'application/vnd.github+json', Authorization: 'Bearer ' + state.token };
+  function api(method, path, body) {
+    // view-only mode never writes (GitHub would refuse it anyway: the view-only token is read-only)
+    if (state.viewer && method !== 'GET') return Promise.reject(new UserError('View-only mode: changes cannot be saved.'));
+    return apiWith(state.token, method, path, body);
+  }
+  async function apiWith(token, method, path, body) {
+    const headers = { Accept: 'application/vnd.github+json', Authorization: 'Bearer ' + token };
     if (body) headers['Content-Type'] = 'application/json';
     const response = await fetch(CONFIG.apiBase.replace(/\/+$/, '') + path, {
       method, headers, cache: 'no-store', body: body ? JSON.stringify(body) : undefined
@@ -207,24 +228,58 @@
   }
 
   /* ---------- token ---------- */
+  // A saved session is either a team member's own token (TOKEN_KEY) or a view-only one (VIEW_KEY).
   function readToken() {
     try {
-      const saved = localStorage.getItem(TOKEN_KEY);
-      if (saved) return { token: saved, remember: true };
-      const session = sessionStorage.getItem(TOKEN_KEY);
-      if (session) return { token: session, remember: false };
-    } catch (err) { /* storage unavailable */ }
-    return { token: '', remember: false };
+      for (const [store, remember] of [[localStorage, true], [sessionStorage, false]]) {
+        const saved = store.getItem(TOKEN_KEY);
+        if (saved) return { token: saved, remember, viewer: false };
+        const view = JSON.parse(store.getItem(VIEW_KEY) || 'null');
+        if (isObject(view) && typeof view.token === 'string' && view.token) return { token: view.token, remember, viewer: true, stamp: view.stamp };
+      }
+    } catch (err) { /* storage unavailable or damaged */ }
+    return { token: '', remember: false, viewer: false };
   }
-  function storeToken(token, remember) {
+  function storeToken(token, remember, viewer) {
     try {
-      localStorage.removeItem(TOKEN_KEY);
-      sessionStorage.removeItem(TOKEN_KEY);
-      (remember ? localStorage : sessionStorage).setItem(TOKEN_KEY, token);
+      clearToken();
+      const store = remember ? localStorage : sessionStorage;
+      if (viewer) store.setItem(VIEW_KEY, JSON.stringify({ token, stamp: viewStamp() }));
+      else store.setItem(TOKEN_KEY, token);
     } catch (err) { /* storage unavailable: the token lasts until the page is closed */ }
   }
   function clearToken() {
-    try { localStorage.removeItem(TOKEN_KEY); sessionStorage.removeItem(TOKEN_KEY); } catch (err) { /* ignore */ }
+    try { [localStorage, sessionStorage].forEach((s) => { s.removeItem(TOKEN_KEY); s.removeItem(VIEW_KEY); }); } catch (err) { /* ignore */ }
+  }
+
+  /* ---------- view-only password ---------- */
+  const canCrypt = () => Boolean(window.crypto && window.crypto.subtle && window.isSecureContext !== false);
+  const toB64 = (bytes) => btoa(String.fromCharCode.apply(null, bytes));
+  const fromB64 = (value) => Uint8Array.from(atob(value), (c) => c.charCodeAt(0));
+  // Identifies the current view-access.js, so a saved view-only session ends when the password is changed.
+  const viewStamp = () => (VIEW_ACCESS ? VIEW_ACCESS.data.slice(-24) : '');
+
+  async function viewKey(password, salt, iterations) {
+    const material = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations, hash: 'SHA-256' }, material,
+      { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  }
+  async function sealViewToken(token, password) {
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await viewKey(password, salt, VIEW_ITERATIONS);
+    const data = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(token)));
+    return { version: 1, kdf: 'PBKDF2-SHA256', cipher: 'AES-256-GCM', iterations: VIEW_ITERATIONS, salt: toB64(salt), iv: toB64(iv), data: toB64(data) };
+  }
+  // Returns the token, or '' when the password is wrong (AES-GCM refuses to decrypt with a wrong key).
+  async function openViewToken(password) {
+    try {
+      const key = await viewKey(password, fromB64(VIEW_ACCESS.salt), VIEW_ACCESS.iterations);
+      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(VIEW_ACCESS.iv) }, key, fromB64(VIEW_ACCESS.data));
+      return new TextDecoder().decode(plain);
+    } catch (err) {
+      return '';
+    }
   }
 
   /* ---------- loading and data model ---------- */
@@ -701,7 +756,8 @@
     .map((s) => `<span class="count-chip"><i style="background:${STATUS_COLOR[s]}"></i>${counts[s]} ${esc(s.toLowerCase())}</span>`).join('');
 
   function renderProblems() {
-    if (!state.problems.length) { $('alerts').innerHTML = ''; return; }
+    // data problems are for the team, who can fix them; viewers just see the data that could be read
+    if (!state.problems.length || state.viewer) { $('alerts').innerHTML = ''; return; }
     const items = state.problems.map((p) => `<li><code>${esc(p.file)}</code>: ${esc(p.message)}</li>`).join('');
     $('alerts').innerHTML = `<div class="alert warning" role="status"><h2>Some project data needs fixing</h2>
       <p>The rest of the page is shown normally. Fix the files in the data repository on GitHub
@@ -717,8 +773,11 @@
   }
 
   function renderAccount() {
+    const signOutButton = '<button type="button" class="linklike" id="signOut">Sign out</button>';
+    if (state.viewer) { $('account').innerHTML = `<strong>View-only mode</strong> · ${signOutButton}`; return; }
     const who = state.login ? `<strong>${esc(state.login)}</strong>` : 'GitHub';
-    $('account').innerHTML = `Connected as ${who}${state.canEdit ? '' : ' (read-only)'} · <a href="${esc(githubUrl('GUIDE.md'))}" target="_blank" rel="noopener">Guide</a> · <button type="button" class="linklike" id="signOut">Sign out</button>`;
+    const viewAccess = state.canEdit && canCrypt() ? ' · <button type="button" class="linklike" id="viewAccessOpen">View-only access</button>' : '';
+    $('account').innerHTML = `Connected as ${who}${state.canEdit ? '' : ' (read-only)'} · <a href="${esc(githubUrl('GUIDE.md'))}" target="_blank" rel="noopener">Guide</a>${viewAccess} · ${signOutButton}`;
   }
 
   function actionButtons(kind, ref, label) {
@@ -1147,11 +1206,13 @@
   }
 
   /* ---------- connect / sign out ---------- */
-  function showConnect(message) {
+  // where: 'team' (token form) or 'view' (password form) = the form that shows the message
+  function showConnect(message, where) {
     $('loading').hidden = true;
     $('dashboard').hidden = true;
     $('connectPanel').hidden = false;
-    $('connectError').textContent = message || '';
+    $('connectError').textContent = where === 'view' ? '' : (message || '');
+    $('viewError').textContent = where === 'view' ? (message || '') : '';
   }
   function clearData() {
     state.site = null; state.files = new Map(); state.loadProblems = [];
@@ -1163,23 +1224,29 @@
     $('statusRing').style.background = '';
     document.title = BASE_TITLE;
   }
-  async function connectWith(token, remember) {
+  async function connectWith(token, remember, viewer) {
     state.token = token;
+    state.viewer = Boolean(viewer);
     $('connectPanel').hidden = true;
     $('loading').hidden = false;
     let repo;
     try {
       repo = await api('GET', repoUrl());
     } catch (err) {
-      state.token = '';
+      state.token = ''; state.viewer = false;
       if (err instanceof ApiError && [401, 403, 404].includes(err.status)) clearToken();
+      if (viewer && err instanceof ApiError && [401, 403, 404].includes(err.status)) {
+        return showConnect('The password is right, but view-only access is not working at the moment (it may have expired or been switched off). Please tell the CFD team.', 'view');
+      }
       if (err instanceof ApiError && err.status === 401) return showConnect('GitHub did not accept this token: check that you copied all of it and that it has not expired.');
       if (err instanceof ApiError && (err.status === 403 || err.status === 404)) return showConnect(`This token cannot see the repository ${CONFIG.dataRepository}. Create it with access to that repository, and make sure you are a collaborator.`);
-      return showConnect(errorText(err));
+      return showConnect(errorText(err), viewer ? 'view' : 'team');
     }
-    storeToken(token, remember);
-    state.canEdit = Boolean(repo && repo.permissions && repo.permissions.push);
-    try { const me = await api('GET', '/user'); state.login = (me && me.login) || ''; } catch (err) { state.login = ''; }
+    storeToken(token, remember, viewer);
+    // the view-only token's account is the repository owner's: never show it, and never offer editing
+    state.canEdit = !viewer && Boolean(repo && repo.permissions && repo.permissions.push);
+    state.login = '';
+    if (!viewer) { try { const me = await api('GET', '/user'); state.login = (me && me.login) || ''; } catch (err) { state.login = ''; } }
     $('loading').hidden = true;
     $('connectPanel').hidden = true;
     $('dashboard').hidden = false;
@@ -1189,14 +1256,125 @@
     } catch (err) {
       renderAccount();
       $('alerts').innerHTML = `<div class="alert error" role="alert"><h2>The project data could not be loaded</h2><p>${esc(errorText(err))}</p>
-        <p>The data must be in <code>${esc(SITE_PATH)}</code> and <code>data/projects/</code> of ${esc(CONFIG.dataRepository)} (branch ${esc(CONFIG.branch)}).</p></div>`;
+        ${viewer ? '' : `<p>The data must be in <code>${esc(SITE_PATH)}</code> and <code>data/projects/</code> of ${esc(CONFIG.dataRepository)} (branch ${esc(CONFIG.branch)}).</p>`}</div>`;
     }
   }
+  async function onViewSubmit(event) {
+    event.preventDefault();
+    const input = $('viewPassword');
+    const button = $('viewSubmit');
+    if (!input.value || button.disabled) return;
+    button.disabled = true;
+    button.textContent = 'Checking…';
+    $('viewError').textContent = '';
+    const token = await openViewToken(input.value);
+    button.disabled = false;
+    button.textContent = 'View the dashboard';
+    if (!token) { $('viewError').textContent = 'Wrong password.'; input.select(); return; }
+    input.value = '';
+    connectWith(token, $('rememberView').checked, true);
+  }
   function signOut() {
+    const wasViewer = state.viewer;
     clearToken();
-    state.token = ''; state.login = ''; state.canEdit = false;
+    state.token = ''; state.login = ''; state.canEdit = false; state.viewer = false;
     clearData();
-    showConnect('You are signed out. Your token has been removed from this browser.');
+    if (wasViewer) showConnect('You are signed out.', 'view');
+    else showConnect('You are signed out. Your token has been removed from this browser.');
+  }
+
+  /* ---------- view-only access setup (team members) ---------- */
+  // owner/name of the repository that publishes this page, when it can be told from the address (owner.github.io/name/)
+  function dashboardRepository() {
+    const host = location.hostname.toLowerCase();
+    if (!host.endsWith('.github.io')) return '';
+    const owner = host.slice(0, -'.github.io'.length);
+    const first = location.pathname.split('/').filter(Boolean)[0];
+    return first && first !== 'index.html' ? `${owner}/${first}` : `${owner}/${host}`;
+  }
+  function openViewAccessDialog() {
+    const form = $('viewAccessForm');
+    form.reset();
+    $('vaError').textContent = '';
+    $('vaResult').hidden = true;
+    $('vaOutput').value = '';
+    $('vaSubmit').hidden = false;
+    $('vaOwner').textContent = CONFIG.dataRepository.split('/')[0];
+    $('vaRepo').textContent = CONFIG.dataRepository;
+    $('vaState').innerHTML = VIEW_ACCESS
+      ? '<span class="badge green">On</span> View-only access is switched on. Generating again replaces the current password.'
+      : '<span class="badge">Off</span> View-only access is switched off: the sign-in page shows only the token form.';
+    const repo = dashboardRepository();
+    $('vaFileLink').innerHTML = repo
+      ? `<a href="https://github.com/${esc(repo)}/edit/main/view-access.js" target="_blank" rel="noopener"><code>view-access.js</code> of ${esc(repo)}</a>`
+      : '<code>view-access.js</code> of the dashboard repository';
+    $('vaEdit').hidden = !repo;
+    if (repo) $('vaEdit').href = `https://github.com/${repo}/edit/main/view-access.js`;
+    $('viewAccessDialog').showModal();
+    $('vaToken').focus();
+  }
+  // The token must read the data and must NOT be able to write: otherwise anyone with the password could change it.
+  async function checkViewToken(token) {
+    if (/^gh[po]_/.test(token)) throw new UserError('This is a classic token: classic tokens can always change private repositories. Create a fine-grained token (it starts with github_pat_) whose only permission is Contents: Read-only.');
+    try {
+      await apiWith(token, 'GET', repoUrl());
+      await apiWith(token, 'GET', `${repoUrl()}/contents/${encodePath(SITE_PATH)}?ref=${encodeURIComponent(CONFIG.branch)}`);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) throw new UserError('GitHub did not accept this token: check that you copied all of it and that it has not expired.');
+      if (err instanceof ApiError && (err.status === 403 || err.status === 404)) throw new UserError(`This token cannot read ${CONFIG.dataRepository}. Under Repository access choose that repository, and give Contents the access Read-only.`);
+      throw err;
+    }
+    // Write test that cannot change anything: create a branch pointing to a commit that does not exist.
+    // A token that can write gets 422 (no such commit); a read-only token gets 403 (not allowed).
+    try {
+      await apiWith(token, 'POST', `${repoUrl()}/git/refs`, { ref: `refs/heads/view-access-check-${Date.now()}`, sha: '0'.repeat(40) });
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 403 || err.status === 404)) return;
+      if (err instanceof ApiError && err.status === 422) throw new UserError('This token can CHANGE the data, so it cannot be used for view-only access. Create a new fine-grained token whose only permission is Contents: Read-only.');
+      throw err;
+    }
+    throw new UserError('This token can CHANGE the data, so it cannot be used for view-only access. Create a new fine-grained token whose only permission is Contents: Read-only.');
+  }
+  async function onViewAccessSubmit(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const token = $('vaToken').value.trim();
+    const pass = $('vaPass').value;
+    $('vaError').textContent = '';
+    if (!form.reportValidity()) return;
+    if (pass.length < VIEW_MIN_PASSWORD) { $('vaError').textContent = `The password needs at least ${VIEW_MIN_PASSWORD} characters.`; return; }
+    if (pass !== $('vaPass2').value) { $('vaError').textContent = 'The two passwords are different.'; return; }
+    const button = $('vaSubmit');
+    button.disabled = true;
+    button.textContent = 'Checking the token…';
+    try {
+      await checkViewToken(token);
+      button.textContent = 'Encrypting…';
+      const sealed = await sealViewToken(token, pass);
+      $('vaOutput').value = [
+        `// View-only access for colleagues of other departments: ON (generated on ${todayIso()}). Do not edit by hand.`,
+        '// It contains a READ-ONLY GitHub token of the data repository, encrypted with the viewers\' password.',
+        '// To change the password, generate it again from the dashboard (footer → "View-only access").',
+        '// To switch it off: delete the token in GitHub settings, and put back: window.CFD_VIEW_ACCESS = null;',
+        `window.CFD_VIEW_ACCESS = ${JSON.stringify(sealed, null, 2)};`,
+        ''
+      ].join('\n');
+      $('vaResult').hidden = false;
+      $('vaSubmit').hidden = true;
+      $('vaToken').value = ''; $('vaPass').value = ''; $('vaPass2').value = '';
+      $('vaOutput').focus();
+      $('vaOutput').select();
+    } catch (err) {
+      $('vaError').textContent = errorText(err);
+    }
+    button.disabled = false;
+    button.textContent = 'Generate';
+  }
+  async function copyViewAccess() {
+    const output = $('vaOutput');
+    try { await navigator.clipboard.writeText(output.value); }
+    catch (err) { output.select(); document.execCommand('copy'); }
+    toast('Copied. Now paste it into view-access.js on GitHub and commit.', 'ok');
   }
 
   function onDocumentClick(event) {
@@ -1220,6 +1398,7 @@
       return;
     }
     if (t.closest('#signOut')) { signOut(); return; }
+    if (t.closest('#viewAccessOpen')) { openViewAccessDialog(); return; }
     if (state.busy && t.closest('[data-create],[data-log],[data-log-project],[data-edit],[data-delete]')) return;
     const create = t.closest('[data-create]');
     if (create) {
@@ -1265,13 +1444,16 @@
       $('tokenInput').value = '';
       connectWith(token, $('rememberToken').checked);
     });
+    $('viewForm').addEventListener('submit', onViewSubmit);
+    $('viewAccessForm').addEventListener('submit', onViewAccessSubmit);
+    $('vaCopy').addEventListener('click', copyViewAccess);
     $('updateForm').addEventListener('submit', onUpdateSubmit);
     $('editForm').addEventListener('submit', onEntitySubmit);
     $('fItem').addEventListener('change', () => {
       const item = dialogProject && dialogProject.itemsById.get($('fItem').value);
       if (item && !dialogUpdate) { dialogItem = item; setUpdateDefaults(item); }
     });
-    ['updateDialog', 'editDialog'].forEach((id) => {
+    ['updateDialog', 'editDialog', 'viewAccessDialog'].forEach((id) => {
       const dialog = $(id);
       dialog.addEventListener('click', (e) => { if (e.target === dialog) dialog.close(); });
       dialog.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', () => dialog.close()));
@@ -1288,8 +1470,15 @@
       $('connectForm').querySelector('button').disabled = true;
       return;
     }
+    const viewable = Boolean(VIEW_ACCESS) && canCrypt();
+    $('viewOption').hidden = !viewable;
+    $('teamTitle').hidden = !viewable;
+    $('tokenHelp').open = !viewable; // with two ways to sign in, keep the page short
     const saved = readToken();
-    if (saved.token) connectWith(saved.token, saved.remember);
+    if (saved.token && saved.viewer && (!viewable || saved.stamp !== viewStamp())) {
+      clearToken(); // the password was changed or view-only access was switched off
+      showConnect(viewable ? 'The view-only password has changed: please enter the new one.' : '', 'view');
+    } else if (saved.token) connectWith(saved.token, saved.remember, saved.viewer);
     else showConnect('');
   }
 

@@ -251,6 +251,18 @@ dialog > form { padding: 22px; } /* padding lives on the form, so a click on the
 .connect-help { border-top: 1px solid var(--line); margin-top: 8px; padding-top: 4px; }
 .connect-help ol { margin: 6px 0 10px; padding-left: 22px; }
 .connect-help li { margin: 5px 0; }
+.connect-help ul { margin: 6px 0 10px; padding-left: 22px; }
+.connect-option + .connect-option { border-top: 1px solid var(--line); margin-top: 20px; padding-top: 20px; }
+.connect-option h3 { font-size: 17px; margin: 0 0 4px; }
+.connect-option > .muted { margin: 0; max-width: 62ch; }
+
+/* view-only access setup dialog */
+.va-state { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; margin: 0 0 10px; color: var(--muted); font-size: 14px; }
+.va-steps { margin: 0 0 14px; padding-left: 22px; color: #dcdde3; font-size: 14px; }
+.va-steps li { margin: 6px 0; }
+.va-result { margin: 4px 0 6px; }
+.va-result textarea { min-height: 180px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.va-result-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 
 .entity-actions { display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; }
 .icon-button { width: 32px; height: 32px; padding: 0; border-radius: 8px; }

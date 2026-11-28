@@ -12,6 +12,7 @@
   <link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="assets/css/style.css">
   <script src="config.js"></script>
+  <script src="view-access.js"></script>
   <script src="assets/js/app.js" defer></script>
 </head>
 <body>
@@ -34,31 +35,50 @@
     <p class="loading" id="loading">Loading…</p>
 
     <section class="panel connect" id="connectPanel" hidden aria-labelledby="connectTitle">
-      <h2 id="connectTitle">Team members only</h2>
+      <h2 id="connectTitle">Sign in</h2>
       <p>This page is public, but the project data is not: it is stored in the private GitHub repository
-        <code id="repoName"></code> and appears here only after you connect with your GitHub access token.</p>
-      <form id="connectForm" class="connect-form">
-        <div>
-          <label for="tokenInput">Your GitHub access token</label>
-          <input id="tokenInput" type="password" autocomplete="off" spellcheck="false" required placeholder="github_pat_… or ghp_…">
-        </div>
-        <label class="check"><input type="checkbox" id="rememberToken" checked> Remember me on this device (only on your own computer or phone)</label>
-        <div><button type="submit">Connect</button></div>
-        <p class="connect-error" id="connectError" role="alert"></p>
-      </form>
-      <details class="connect-help" open>
-        <summary>How do I get a token? (once, about 2 minutes)</summary>
-        <ol>
-          <li>On GitHub open <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token</a>.</li>
-          <li>Give it a name (e.g. <em>CFD dashboard</em>) and an expiration, for example one year. When it expires, create a new one.</li>
-          <li><strong>Resource owner:</strong> the owner of the data repository. <strong>Repository access:</strong> <em>Only select repositories</em>, then choose the data repository.</li>
-          <li><strong>Permissions:</strong> give <em>Contents</em> the access <em>Read and write</em>.</li>
-          <li>Generate the token, copy it and paste it above.</li>
-        </ol>
-        <p class="muted">If the data repository belongs to another person's personal account, GitHub does not let fine-grained tokens reach it.
-          In that case create a <a href="https://github.com/settings/tokens/new" target="_blank" rel="noopener">classic token</a> with the <em>repo</em> scope instead.
-          Your token stays in this browser and is sent only to GitHub. You can cancel it at any time in your GitHub settings.</p>
-      </details>
+        <code id="repoName"></code> and appears here only after you sign in.</p>
+
+      <div class="connect-option" id="viewOption" hidden>
+        <h3>View only</h3>
+        <p class="muted">For colleagues of other departments: enter the password you received from the CFD team.
+          You can see all projects and updates, but you cannot change anything.</p>
+        <form id="viewForm" class="connect-form">
+          <div>
+            <label for="viewPassword">Password</label>
+            <input id="viewPassword" type="password" autocomplete="current-password" required>
+          </div>
+          <label class="check"><input type="checkbox" id="rememberView" checked> Remember me on this device (only on your own computer or phone)</label>
+          <div><button type="submit" id="viewSubmit">View the dashboard</button></div>
+          <p class="connect-error" id="viewError" role="alert"></p>
+        </form>
+      </div>
+
+      <div class="connect-option">
+        <h3 id="teamTitle" hidden>CFD team: view and edit</h3>
+        <form id="connectForm" class="connect-form">
+          <div>
+            <label for="tokenInput">Your GitHub access token</label>
+            <input id="tokenInput" type="password" autocomplete="off" spellcheck="false" required placeholder="github_pat_… or ghp_…">
+          </div>
+          <label class="check"><input type="checkbox" id="rememberToken" checked> Remember me on this device (only on your own computer or phone)</label>
+          <div><button type="submit">Connect</button></div>
+          <p class="connect-error" id="connectError" role="alert"></p>
+        </form>
+        <details class="connect-help" id="tokenHelp" open>
+          <summary>How do I get a token? (once, about 2 minutes)</summary>
+          <ol>
+            <li>On GitHub open <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token</a>.</li>
+            <li>Give it a name (e.g. <em>CFD dashboard</em>) and an expiration, for example one year. When it expires, create a new one.</li>
+            <li><strong>Resource owner:</strong> the owner of the data repository. <strong>Repository access:</strong> <em>Only select repositories</em>, then choose the data repository.</li>
+            <li><strong>Permissions:</strong> give <em>Contents</em> the access <em>Read and write</em>.</li>
+            <li>Generate the token, copy it and paste it above.</li>
+          </ol>
+          <p class="muted">If the data repository belongs to another person's personal account, GitHub does not let fine-grained tokens reach it.
+            In that case create a <a href="https://github.com/settings/tokens/new" target="_blank" rel="noopener">classic token</a> with the <em>repo</em> scope instead.
+            Your token stays in this browser and is sent only to GitHub. You can cancel it at any time in your GitHub settings.</p>
+        </details>
+      </div>
     </section>
 
     <div id="dashboard" hidden>
@@ -167,6 +187,64 @@
       <div class="dialog-actions">
         <button type="button" class="secondary" data-close>Cancel</button>
         <button type="submit" id="editSubmit">Save changes</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="viewAccessDialog" aria-labelledby="viewAccessTitle">
+    <form id="viewAccessForm">
+      <div class="dialog-head">
+        <div>
+          <h2 id="viewAccessTitle">View-only access</h2>
+          <div class="muted">Let colleagues of other departments see the dashboard with a password, without being able to change anything.</div>
+        </div>
+        <button type="button" class="secondary dialog-close" data-close aria-label="Close">×</button>
+      </div>
+      <p class="va-state" id="vaState"></p>
+      <ol class="va-steps">
+        <li>The <strong>owner of the data repository</strong> (<code id="vaOwner"></code>) creates a
+          <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">fine-grained token</a>:
+          name <em>CFD dashboard: view only</em>, an expiration (for example one year), <strong>Repository access:</strong>
+          <em>Only select repositories</em> → <code id="vaRepo"></code>, <strong>Permissions:</strong> <em>Contents</em> →
+          <strong>Read-only</strong>, nothing else.</li>
+        <li>Paste the token below, choose the password you will give to the other departments, and click <strong>Generate</strong>.
+          The page checks that the token can read the data and <em>cannot</em> change it.</li>
+        <li>Copy the result into <span id="vaFileLink"><code>view-access.js</code> of the dashboard repository</span> on GitHub
+          (replace all of it) and commit. About a minute later the password works.</li>
+      </ol>
+      <div class="grid form-box">
+        <div class="full">
+          <label for="vaToken">Read-only token *</label>
+          <input id="vaToken" type="password" autocomplete="off" spellcheck="false" required placeholder="github_pat_…">
+        </div>
+        <div><label for="vaPass">Password for viewers *</label><input id="vaPass" type="password" autocomplete="new-password" required minlength="10"></div>
+        <div><label for="vaPass2">Repeat the password *</label><input id="vaPass2" type="password" autocomplete="new-password" required></div>
+        <p class="field-hint full">At least 10 characters; a short sentence is easy to share and hard to guess. Anyone who has the password can
+          read all project data, so give it only to the people who should see it.</p>
+      </div>
+      <p class="connect-error" id="vaError" role="alert"></p>
+      <div id="vaResult" class="va-result" hidden>
+        <label for="vaOutput">New content of <code>view-access.js</code></label>
+        <textarea id="vaOutput" readonly spellcheck="false"></textarea>
+        <div class="va-result-actions">
+          <button type="button" class="secondary small" id="vaCopy">Copy</button>
+          <a class="button secondary small" id="vaEdit" target="_blank" rel="noopener" hidden>Open view-access.js on GitHub</a>
+        </div>
+      </div>
+      <details class="connect-help">
+        <summary>Change the password, or switch view-only access off</summary>
+        <ul>
+          <li><strong>New password:</strong> generate again (you can reuse the same token) and replace <code>view-access.js</code>.
+            Viewers are then asked for the new password.</li>
+          <li><strong>Switch off at once:</strong> delete the read-only token in the owner's GitHub settings
+            (<em>Developer settings → Personal access tokens</em>). Nobody can view the data with the password any more,
+            even people who were already signed in. To switch it on again, create a new token and generate again.</li>
+          <li><strong>When the token expires</strong>, viewers see a message and you need to create a new token and generate again.</li>
+        </ul>
+      </details>
+      <div class="dialog-actions">
+        <button type="button" class="secondary" data-close>Close</button>
+        <button type="submit" id="vaSubmit">Generate</button>
       </div>
     </form>
   </dialog>
