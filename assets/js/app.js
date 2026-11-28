@@ -12,8 +12,7 @@
    generate view-access.js from the "View-only access" dialog (footer), which refuses tokens that can write.
 
    Views (the part of the address after #):
-     #/                         home: status overview, "needs attention", active work, one card per project,
-                                latest notes of all projects with a search
+     #/                         home: status overview, "needs attention", active work, one card per project
      #/project/<id>             one project: progress, activity timeline, work items, recent updates
      #/project/<id>/<itemId>    same, opened on one work item
 
@@ -55,8 +54,6 @@
   const DONE = ['Completed', 'Extended'];
   const ACTIVE = ['To do', 'In progress', 'On hold'];
   const RECENT_SIZE = 6;
-  const NOTES_SIZE = 8;          // latest notes on the home page
-  const SEARCH_LIMIT = 50;       // search results shown at most
   const ATTENTION_SIZE = 6;      // "Needs attention" rows before "Show all"
   const STALE_DAYS = 21;         // an "In progress" work item without updates for this long needs attention
   const TOKEN_KEY = 'physis-cfd:token';
@@ -84,8 +81,7 @@
     itemFilter: 'all',        // all | open | done
     recentAll: false,
     attentionAll: false,
-    editMode: false,          // team members: show the add / edit / delete buttons
-    query: ''                 // search in all notes (home page)
+    editMode: false           // team members: show the add / edit / delete buttons
   };
   const $ = (id) => document.getElementById(id);
   // Logging an update is always available to team members; adding, renaming and deleting only in edit mode.
@@ -148,8 +144,6 @@
   }
   // The same text on one line, without formatting marks (tooltips, card previews).
   const plain = (value) => String(value == null ? '' : value).replace(/`/g, '').replace(/^\s*[-*•]\s+/gm, '• ').replace(/\s*\n\s*/g, ' ').trim();
-  // for searching: lower case, without accents
-  const fold = (value) => String(value || '').normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase();
   function uniqueNames(values) {
     const seen = new Set();
     return values.flatMap((v) => String(v || '').split(/[;,]/)).map((v) => v.trim()).filter((v) => {
@@ -805,7 +799,6 @@
       document.title = BASE_TITLE;
       renderOverview();
       renderProjectGrid();
-      renderNotes();
       $('projectView').innerHTML = '';
     }
   }
@@ -960,44 +953,13 @@
       || `<div class="panel empty">No projects yet.${state.canEdit ? ' Switch on “Edit mode” (top right), then use “New project”.' : ''}</div>`;
   }
 
-  // One update in a list of notes (home page and the project's "Recent updates").
-  function noteItem(u, opts = {}) {
+  // One update in the project's "Recent updates".
+  function noteItem(u) {
     const meta = [u.by ? `by ${esc(u.by)}` : '', u.progress !== null ? `${esc(u.progress)}%` : ''].filter(Boolean).join(' · ');
     return `<li><div class="recent-top"><time datetime="${esc(u.start)}">${esc(stepRange(u))}</time>${badge(u.status)}</div>
       <a class="recent-item" href="${itemHref(u.project.id, u.item.id)}">${esc(u.item.title)}</a>
-      ${opts.where ? `<div class="recent-where">${esc(u.project.name)} › ${esc(u.item.sub.name)}</div>` : ''}
       <p>${rich(u.summary)}</p>
-      ${opts.full && u.notes ? `<p class="recent-notes">${rich(u.notes)}</p>` : ''}
-      ${opts.full && u.nextAction ? `<p class="recent-notes"><strong>Next:</strong> ${rich(u.nextAction)}</p>` : ''}
       ${meta ? `<div class="recent-meta">${meta}</div>` : ''}</li>`;
-  }
-  function haystack(u) {
-    if (u.search === undefined) {
-      u.search = fold([u.summary, u.notes, u.nextAction, u.by, u.status, u.item.title, u.item.sub.name, u.project.name, u.start, formatDate(u.start)].join(' \n '));
-    }
-    return u.search;
-  }
-  // Home page: the latest notes of all projects, or the notes that match the search.
-  function renderNotes() {
-    const terms = fold(state.query).split(/\s+/).filter(Boolean);
-    const all = state.updates.slice().sort(byDateDesc);
-    $('notesTitle').textContent = terms.length ? 'Search results' : 'Latest notes';
-    if (!terms.length) {
-      $('notesCount').textContent = all.length ? all.length : '';
-      $('notesCount').title = `${plural(all.length, 'update')} in all`;
-      $('notesList').innerHTML = all.length
-        ? `<ol class="recent-list">${all.slice(0, NOTES_SIZE).map((u) => noteItem(u, { where: true })).join('')}</ol>
-           ${all.length > NOTES_SIZE ? `<p class="notes-hint">Showing the latest ${NOTES_SIZE} of ${all.length}: search to find older ones.</p>` : ''}`
-        : '<p class="empty-note">No updates yet.</p>';
-      return;
-    }
-    const found = all.filter((u) => terms.every((t) => haystack(u).includes(t)));
-    $('notesCount').textContent = found.length;
-    $('notesCount').title = plural(found.length, 'matching update');
-    $('notesList').innerHTML = found.length
-      ? `<ol class="recent-list">${found.slice(0, SEARCH_LIMIT).map((u) => noteItem(u, { where: true, full: true })).join('')}</ol>
-         ${found.length > SEARCH_LIMIT ? `<p class="notes-hint">Showing ${SEARCH_LIMIT} of ${found.length}: add a word to narrow the search.</p>` : ''}`
-      : `<p class="empty-note">No update contains “${esc(state.query.trim())}”.</p>`;
   }
 
   /* ---------- rendering: project page ---------- */
@@ -1388,9 +1350,9 @@
     state.problems = [];
     state.expanded = new Set();
     ['alerts', 'activeList', 'projectGrid', 'projectsActions', 'projectView', 'statusLegend', 'account', 'headerMeta'].forEach((id) => { $(id).innerHTML = ''; });
-    ['attentionList', 'attentionCount', 'notesList', 'notesCount', 'crumbs'].forEach((id) => { $(id).innerHTML = ''; });
+    ['attentionList', 'attentionCount', 'crumbs'].forEach((id) => { $(id).innerHTML = ''; });
     $('statTotal').textContent = '0';
-    state.query = ''; $('noteSearch').value = ''; state.attentionAll = false; state.recentAll = false;
+    state.attentionAll = false; state.recentAll = false;
     $('statusRing').style.background = '';
     document.title = BASE_TITLE;
   }
@@ -1629,7 +1591,6 @@
     });
     $('fProgressRange').addEventListener('input', () => { $('fProgress').value = $('fProgressRange').value; syncProgressRange(); });
     $('fProgress').addEventListener('input', syncProgressRange);
-    $('noteSearch').addEventListener('input', () => { state.query = $('noteSearch').value; renderNotes(); });
     $('editForm').addEventListener('submit', onEntitySubmit);
     $('fItem').addEventListener('change', () => {
       const item = dialogProject && dialogProject.itemsById.get($('fItem').value);

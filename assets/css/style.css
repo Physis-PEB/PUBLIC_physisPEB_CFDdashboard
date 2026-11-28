@@ -482,18 +482,6 @@ body.on-project .eyebrow { font-size: 11px; }
 body.on-project .lede, body.on-project .header-meta { display: none; }
 body.on-project .brand-logo { width: 58px; height: 58px; }
 
-/* ---------- Home: projects + latest notes ---------- */
-.home-columns { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 18px; align-items: start; }
-.notes-column .section-title { justify-content: flex-start; gap: 10px; }
-.notes { padding: 16px 18px; }
-.notes input[type="search"] { margin-bottom: 14px; }
-.notes .recent-list { margin-bottom: 4px; }
-.recent-where { color: var(--muted); font-size: 11.5px; }
-.recent-list .recent-notes { color: var(--muted); font-size: 12.5px; }
-.notes-hint { margin: 8px 0 0; color: var(--faint); font-size: 12px; }
-@media (max-width: 980px) {
-  .home-columns { grid-template-columns: minmax(0, 1fr); gap: 0; }
-}
 @media (max-width: 640px) {
   .attention-row { grid-template-columns: 9px minmax(0, 1fr); }
   .attention-why { grid-column: 2; white-space: normal; }

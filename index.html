@@ -12,10 +12,10 @@
   <link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml">
   <!-- ?v= = version of the page. Browsers keep these files for up to 10 minutes: after changing style.css or app.js,
        change the version here too, so that a browser never mixes a new page with an old script or style. -->
-  <link rel="stylesheet" href="assets/css/style.css?v=2026-11-28">
-  <script src="config.js?v=2026-11-28"></script>
+  <link rel="stylesheet" href="assets/css/style.css?v=2026-11-28.2">
+  <script src="config.js?v=2026-11-28.2"></script>
   <script src="view-access.js"></script>
-  <script src="assets/js/app.js?v=2026-11-28" defer></script>
+  <script src="assets/js/app.js?v=2026-11-28.2" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -116,20 +116,8 @@
           </div>
         </section>
 
-        <div class="home-columns">
-          <div>
-            <div class="section-title"><h2>Projects</h2><span id="projectsActions"></span></div>
-            <div class="project-grid" id="projectGrid"></div>
-          </div>
-          <aside class="notes-column">
-            <div class="section-title"><h2 id="notesTitle">Latest notes</h2><span class="count" id="notesCount"></span></div>
-            <section class="panel notes" aria-labelledby="notesTitle">
-              <input id="noteSearch" type="search" autocomplete="off" spellcheck="false"
-                placeholder="Search all notes: Cd, k-ω, mesh, a name…" aria-label="Search all notes">
-              <div id="notesList"></div>
-            </section>
-          </aside>
-        </div>
+        <div class="section-title"><h2>Projects</h2><span id="projectsActions"></span></div>
+        <div class="project-grid" id="projectGrid"></div>
       </div>
 
       <div id="projectView" hidden></div>
