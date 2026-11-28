@@ -1,6 +1,6 @@
 # CFD Projects dashboard · Physis PEB
 
-The dashboard of the Physis PEB Performances Department's CFD log, published with GitHub Pages.
+The dashboard of the Physis PEB Performance Department's CFD log, published with GitHub Pages.
 
 **This repository contains no project data.** The data is in a private repository (set in
 [`config.js`](config.js)). The page reads and saves it in each visitor's browser, through the GitHub API, with

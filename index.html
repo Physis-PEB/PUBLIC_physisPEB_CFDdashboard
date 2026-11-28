@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>CFD Projects · Physis PEB</title>
-  <meta name="description" content="Team dashboard of the CFD simulation work of the Physis PEB Performances Department (team members only).">
+  <meta name="description" content="Team dashboard of the CFD simulation work of the Physis PEB Performance Department (team members only).">
   <!-- Team-internal page: ask search engines not to list it. -->
   <meta name="robots" content="noindex, nofollow">
   <meta name="referrer" content="no-referrer">
@@ -21,7 +21,7 @@
   <header class="site-header">
     <div class="header-inner">
       <div class="header-copy">
-        <div class="eyebrow">Physis PEB | Performances Department</div>
+        <div class="eyebrow">Physis PEB | Performance Department</div>
         <h1><a class="home-link" href="#/">CFD Projects</a></h1>
         <p class="lede">Shared log of our CFD simulation work: what is running, what is done and what comes next.</p>
         <p class="header-meta" id="headerMeta" aria-live="polite"></p>
@@ -82,6 +82,12 @@
     </section>
 
     <div id="dashboard" hidden>
+      <div class="page-bar" id="pageBar">
+        <nav class="crumbs" id="crumbs" aria-label="Breadcrumb"></nav>
+        <button type="button" class="switch" id="editToggle" role="switch" aria-checked="false" hidden
+          title="Show the buttons to add, rename and delete projects, subprojects, work items and updates"><span class="switch-track" aria-hidden="true"></span>Edit mode</button>
+      </div>
+
       <div id="homeView">
         <section class="panel" aria-labelledby="overviewTitle">
           <h2 id="overviewTitle" class="visually-hidden">Overview</h2>
@@ -92,10 +98,9 @@
               </div>
               <ul class="status-legend" id="statusLegend"></ul>
             </div>
-            <div class="summary-metrics">
-              <div class="summary-metric completed"><strong id="statDone">0</strong><span>Completed + Extended</span></div>
-              <div class="summary-metric blocked"><strong id="statBlocked">0</strong><span>Blocked</span></div>
-              <div class="summary-metric active"><strong id="statActive">0</strong><span>Active work items</span></div>
+            <div class="attention">
+              <div class="panel-head"><h3>Needs attention</h3><span class="count" id="attentionCount"></span></div>
+              <div id="attentionList" class="attention-list"></div>
             </div>
           </div>
           <div class="active-work-section">
@@ -109,8 +114,20 @@
           </div>
         </section>
 
-        <div class="section-title"><h2>Projects</h2><span id="projectsActions"></span></div>
-        <div class="project-grid" id="projectGrid"></div>
+        <div class="home-columns">
+          <div>
+            <div class="section-title"><h2>Projects</h2><span id="projectsActions"></span></div>
+            <div class="project-grid" id="projectGrid"></div>
+          </div>
+          <aside class="notes-column">
+            <div class="section-title"><h2 id="notesTitle">Latest notes</h2><span class="count" id="notesCount"></span></div>
+            <section class="panel notes" aria-labelledby="notesTitle">
+              <input id="noteSearch" type="search" autocomplete="off" spellcheck="false"
+                placeholder="Search all notes: Cd, k-ω, mesh, a name…" aria-label="Search all notes">
+              <div id="notesList"></div>
+            </section>
+          </aside>
+        </div>
       </div>
 
       <div id="projectView" hidden></div>
@@ -119,7 +136,7 @@
 
   <footer class="site-footer">
     <div class="footer-inner">
-      <p>Physis PEB · Performances Department · CFD Projects</p>
+      <p>Physis PEB · Performance Department · CFD Projects</p>
       <p id="account"></p>
     </div>
   </footer>
@@ -138,34 +155,34 @@
           <label for="fItem">Work item *</label>
           <select id="fItem" name="workItemChoice" disabled></select>
         </div>
-        <div><label for="fStart">Start *</label><input id="fStart" name="start" type="date" required></div>
-        <div>
-          <label for="fEnd">End</label><input id="fEnd" name="end" type="date">
-        </div>
-        <p class="field-hint full">Leave <strong>End</strong> empty while the step is still running (shown as “present”): it gets an end date
-          automatically when the next step of this work item is logged. A completed step without an end gets its start date as a reference.</p>
-        <div>
-          <label for="fStatus">Status *</label>
-          <select id="fStatus" name="status" required>
-            <option>To do</option>
-            <option>In progress</option>
-            <option>On hold</option>
-            <option>Blocked</option>
-            <option>Completed</option>
-            <option>Extended</option>
-          </select>
-        </div>
-        <div><label for="fProgress">Progress (%)</label><input id="fProgress" name="progress" type="number" min="0" max="100" step="1" inputmode="numeric" placeholder="Optional"></div>
         <div class="full">
-          <label for="fSummary">Update / result *</label>
-          <textarea id="fSummary" name="summary" required maxlength="3000" placeholder="What did you do? What result, decision or issue came up?"></textarea>
+          <label for="fSummary">What was done / result *</label>
+          <textarea id="fSummary" name="summary" required maxlength="3000" placeholder="e.g. Shape B converged at 120 km/h: Cd = 0.398 (−3% vs shape A)"></textarea>
         </div>
-        <div><label for="fBy">By</label><input id="fBy" name="by" maxlength="120" placeholder="Your name" autocomplete="name"></div>
-        <div><label for="fNext">Next action</label><input id="fNext" name="nextAction" maxlength="1000" placeholder="Next concrete step"></div>
+        <fieldset class="full status-field">
+          <legend>Status *</legend>
+          <div class="status-chips" id="fStatusChips"></div>
+        </fieldset>
         <div class="full">
-          <label for="fNotes">Notes / decisions / blockers</label>
-          <textarea id="fNotes" name="notes" maxlength="3000" placeholder="Optional. Links (https://…) become clickable."></textarea>
+          <label for="fProgress">Progress</label>
+          <div class="progress-input">
+            <input type="range" id="fProgressRange" min="0" max="100" step="5" value="0" aria-label="Progress slider">
+            <input id="fProgress" name="progress" type="number" min="0" max="100" step="1" inputmode="numeric" placeholder="—"><span>%</span>
+          </div>
         </div>
+        <div class="full"><label for="fNext">Next action</label><input id="fNext" name="nextAction" maxlength="1000" placeholder="Next concrete step"></div>
+        <div class="full">
+          <label for="fNotes">Notes: settings, decisions, blockers, where the case is</label>
+          <textarea id="fNotes" name="notes" maxlength="3000" placeholder="e.g.&#10;- k-ω SST, 9M cells, y+ &lt; 1&#10;- case: `/scratch/cfd/fairing/shapeB_120`"></textarea>
+          <p class="field-hint hint-after">Line breaks and “- ” lists are kept · `back-ticks` mark a path or command (click it on the page to copy) · links become clickable</p>
+        </div>
+        <div class="full dates-row">
+          <div><label for="fStart">Start *</label><input id="fStart" name="start" type="date" required></div>
+          <div><label for="fEnd">End</label><input id="fEnd" name="end" type="date"></div>
+          <div><label for="fBy">By</label><input id="fBy" name="by" maxlength="120" placeholder="Your name" autocomplete="name"></div>
+        </div>
+        <p class="field-hint full">Leave <strong>End</strong> empty while this step is still running: it is closed automatically when the next step of
+          this work item is logged.</p>
       </div>
       <div class="dialog-actions">
         <button type="button" class="secondary" data-close>Cancel</button>

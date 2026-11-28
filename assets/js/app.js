@@ -12,9 +12,14 @@
    generate view-access.js from the "View-only access" dialog (footer), which refuses tokens that can write.
 
    Views (the part of the address after #):
-     #/                         home: overview of all work + one card per project
+     #/                         home: status overview, "needs attention", active work, one card per project,
+                                latest notes of all projects with a search
      #/project/<id>             one project: progress, activity timeline, work items, recent updates
      #/project/<id>/<itemId>    same, opened on one work item
+
+   Team members can always log updates; "Edit mode" (top right) shows the buttons to add, rename and delete.
+   Notes keep their line breaks; lines starting with "- " become a list; `back-ticks` mark a path or command
+   (click to copy); links become clickable.
 
    Steps: every update is a step with a "start" and an "end" date (end null = still running, shown as
    "present"). Logging a new step ends the previous running step of the same work item on the new start date.
@@ -38,19 +43,26 @@
 
   // Keep in sync with tools/validate_data.py in the data repository
   const ITEM_STATUSES = ['To do', 'In progress', 'On hold', 'Blocked', 'Completed', 'Extended'];
+  // Pink is the brand and action colour; every status has its own colour (defined in style.css).
   const STATUS_COLOR = {
-    'To do': 'var(--todo)', 'In progress': 'var(--pink)', 'On hold': 'var(--amber)',
-    'Blocked': 'var(--red)', 'Completed': 'var(--green)', 'Extended': 'var(--blue)'
+    'To do': 'var(--todo)', 'In progress': 'var(--blue)', 'On hold': 'var(--amber)',
+    'Blocked': 'var(--red)', 'Completed': 'var(--green)', 'Extended': 'var(--violet)'
   };
   const STATUS_CLASS = {
-    'In progress': 'pink', 'On hold': 'amber', 'Blocked': 'red', 'Completed': 'green', 'Extended': 'blue'
+    'In progress': 'blue', 'On hold': 'amber', 'Blocked': 'red', 'Completed': 'green', 'Extended': 'violet'
   };
+  const STACK_ORDER = ['Completed', 'Extended', 'In progress', 'On hold', 'Blocked', 'To do']; // segments of a progress bar
   const DONE = ['Completed', 'Extended'];
   const ACTIVE = ['To do', 'In progress', 'On hold'];
   const RECENT_SIZE = 6;
+  const NOTES_SIZE = 8;          // latest notes on the home page
+  const SEARCH_LIMIT = 50;       // search results shown at most
+  const ATTENTION_SIZE = 6;      // "Needs attention" rows before "Show all"
+  const STALE_DAYS = 21;         // an "In progress" work item without updates for this long needs attention
   const TOKEN_KEY = 'physis-cfd:token';
   const VIEW_KEY = 'physis-cfd:view';   // view-only session: { token, stamp } (stamp = which view-access.js it came from)
   const BY_KEY = 'physis-cfd:by';
+  const EDIT_KEY = 'physis-cfd:edit';   // "1" = edit mode switched on
   const VIEW_ITERATIONS = 600000;       // PBKDF2 rounds for new view-access.js files
   const VIEW_MIN_PASSWORD = 10;
   const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -70,9 +82,15 @@
     route: { view: 'home', projectId: '', itemId: '' },
     expanded: new Set(),      // "<projectId>/<itemId>" of the work items whose details are open
     itemFilter: 'all',        // all | open | done
-    recentAll: false
+    recentAll: false,
+    attentionAll: false,
+    editMode: false,          // team members: show the add / edit / delete buttons
+    query: ''                 // search in all notes (home page)
   };
   const $ = (id) => document.getElementById(id);
+  // Logging an update is always available to team members; adding, renaming and deleting only in edit mode.
+  const canUseEditMode = () => state.canEdit && !state.viewer; // signed in with a token that can write
+  const editing = () => canUseEditMode() && state.editMode;
 
   /* ---------- small helpers ---------- */
   const esc = (value) => String(value == null ? '' : value)
@@ -102,15 +120,36 @@
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   }
   const dayNumber = (iso) => { const [y, m, d] = iso.split('-').map(Number); return Date.UTC(y, m - 1, d) / 86400000; };
-  // Escape, then turn http(s) links into clickable anchors.
-  function rich(value) {
-    return esc(value).replace(/https?:\/\/(?:(?!&(?:lt|gt|quot|#39);)[^\s])+/g, (url) => {
+  // Turn http(s) links of already escaped text into clickable anchors.
+  function linkify(escaped) {
+    return escaped.replace(/https?:\/\/(?:(?!&(?:lt|gt|quot|#39);)[^\s])+/g, (url) => {
       const trail = /[.,;:!?)\]]+$/.exec(url);
       const cut = trail ? trail[0] : '';
       const href = cut ? url.slice(0, -cut.length) : url;
       return `<a href="${href}" target="_blank" rel="noopener noreferrer">${href}</a>${cut}`;
     });
   }
+  // `text between back-ticks` = a path, command or setting: shown as code, copied with a click.
+  function richInline(line) {
+    const parts = line.split('`');
+    if (parts.length % 2 === 0) { const last = parts.pop(); parts[parts.length - 1] += '`' + last; } // unclosed back-tick: plain text
+    return parts.map((part, i) => (i % 2 ? `<code class="copyable" title="Click to copy">${esc(part)}</code>` : linkify(esc(part)))).join('');
+  }
+  // Notes as written: line breaks kept, lines starting with "- " shown as a list, `code` and links.
+  function rich(value) {
+    let afterText = false;
+    return String(value == null ? '' : value).split(/\r?\n/).map((line) => {
+      const bullet = /^\s*[-*•]\s+(.*)$/.exec(line);
+      if (bullet) { afterText = false; return `<span class="li">${richInline(bullet[1])}</span>`; }
+      const html = (afterText ? '<br>' : '') + richInline(line);
+      afterText = true;
+      return html;
+    }).join('');
+  }
+  // The same text on one line, without formatting marks (tooltips, card previews).
+  const plain = (value) => String(value == null ? '' : value).replace(/`/g, '').replace(/^\s*[-*•]\s+/gm, '• ').replace(/\s*\n\s*/g, ' ').trim();
+  // for searching: lower case, without accents
+  const fold = (value) => String(value || '').normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase();
   function uniqueNames(values) {
     const seen = new Set();
     return values.flatMap((v) => String(v || '').split(/[;,]/)).map((v) => v.trim()).filter((v) => {
@@ -688,6 +727,21 @@
     render();
   }
 
+  // paths and commands written between back-ticks: one click copies them
+  async function copyText(value) {
+    try {
+      await navigator.clipboard.writeText(value);
+    } catch (err) {
+      const area = document.createElement('textarea');
+      area.value = value;
+      document.body.appendChild(area);
+      area.select();
+      document.execCommand('copy');
+      area.remove();
+    }
+    toast(`Copied: ${value.length > 70 ? value.slice(0, 70) + '…' : value}`, 'ok');
+  }
+
   let toastTimer = 0;
   function toast(message, kind) {
     const box = $('toast');
@@ -736,6 +790,8 @@
     renderHeaderMeta();
     renderAccount();
     const onProject = state.route.view === 'project';
+    document.body.classList.toggle('on-project', onProject); // slimmer header on project pages
+    renderPageBar();
     $('homeView').hidden = onProject;
     $('projectView').hidden = !onProject;
     if (onProject) {
@@ -744,13 +800,49 @@
       document.title = BASE_TITLE;
       renderOverview();
       renderProjectGrid();
+      renderNotes();
       $('projectView').innerHTML = '';
     }
   }
 
+  function renderPageBar() {
+    const onProject = state.route.view === 'project';
+    const p = onProject ? state.projectsById.get(state.route.projectId) : null;
+    $('crumbs').innerHTML = onProject
+      ? `<a href="#/">← All projects</a>${p ? `<span aria-hidden="true">/</span><span>${esc(p.name)}</span>` : ''}` : '';
+    $('editToggle').hidden = !canUseEditMode();
+    $('editToggle').setAttribute('aria-checked', String(editing()));
+    $('pageBar').hidden = !onProject && !canUseEditMode();
+  }
+  function setEditMode(on) {
+    if (!canUseEditMode()) return;
+    state.editMode = on;
+    try { localStorage.setItem(EDIT_KEY, on ? '1' : '0'); } catch (err) { /* storage unavailable */ }
+    render();
+    if (on) toast('Edit mode: you can now add, rename and delete projects, subprojects, work items and updates.', 'ok');
+  }
+
+  // Pink-to-green gradient bar with quarter marks: the home page and the overall bar at the top of a project.
   function thermo(pct, label) {
     const value = pct === null ? 0 : pct;
     return `<div class="thermometer-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${value}" aria-label="${esc(label)}"><div class="thermometer-fill" style="width:${value}%"></div></div>`;
+  }
+  // Progress bar of one work item, in the colour of its status (project pages).
+  function meter(pct, label, status) {
+    const value = pct === null ? 0 : pct;
+    return `<div class="meter" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${value}" aria-label="${esc(label)}">`
+      + `<span style="width:${value}%;background:${STATUS_COLOR[statusKey(status)]}"></span></div>`;
+  }
+  // Progress bar of several work items: its length is their average progress, split by status
+  // (e.g. green = progress of completed items, blue = progress of items in progress, red = blocked).
+  function stackMeter(items, label) {
+    const pct = avgPct(items);
+    const segments = items.length ? STACK_ORDER.map((s) => {
+      const group = items.filter((i) => statusKey(i.status) === s);
+      const width = group.reduce((sum, i) => sum + itemPct(i), 0) / items.length;
+      return width > 0 ? `<span style="width:${width.toFixed(2)}%;background:${STATUS_COLOR[s]}" title="${esc(`${s}: ${plural(group.length, 'work item')}`)}"></span>` : '';
+    }).join('') : '';
+    return `<div class="meter" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct || 0}" aria-label="${esc(label)}">${segments}</div>`;
   }
   const countChips = (counts) => ITEM_STATUSES.filter((s) => counts[s])
     .map((s) => `<span class="count-chip"><i style="background:${STATUS_COLOR[s]}"></i>${counts[s]} ${esc(s.toLowerCase())}</span>`).join('');
@@ -781,7 +873,7 @@
   }
 
   function actionButtons(kind, ref, label) {
-    if (!state.canEdit) return '';
+    if (!editing()) return '';
     return `<span class="entity-actions"><button type="button" class="icon-button edit" data-edit="${kind}" data-ref="${esc(ref)}" title="Edit ${esc(label)}" aria-label="Edit ${esc(label)}">${ICON_EDIT}</button><button type="button" class="icon-button delete" data-delete="${kind}" data-ref="${esc(ref)}" title="Delete ${esc(label)}" aria-label="Delete ${esc(label)}">${ICON_DELETE}</button></span>`;
   }
 
@@ -790,9 +882,7 @@
     const counts = countStatuses(state.items);
     const total = state.items.length;
     $('statTotal').textContent = total;
-    $('statDone').textContent = counts.Completed + counts.Extended;
-    $('statBlocked').textContent = counts.Blocked;
-    $('statActive').textContent = counts['To do'] + counts['In progress'] + counts['On hold'];
+    renderAttention();
     let offset = 0;
     const stops = total
       ? ITEM_STATUSES.filter((s) => counts[s] > 0).map((s) => { const start = offset; offset += (counts[s] / total) * 100; return `${STATUS_COLOR[s]} ${start}% ${offset}%`; }).join(',')
@@ -808,12 +898,39 @@
     $('activeList').innerHTML = active.length ? active.map((item) => {
       const has = Number.isFinite(item.progress);
       const pct = has ? Math.max(0, Math.min(100, item.progress)) : 0;
-      const context = `Project: ${item.project.name} · Subproject: ${item.sub.name}`;
+      const context = `${item.project.name} › ${item.sub.name}`;
       return `<div class="active-progress-row">
         <div class="active-work-label"><a href="${itemHref(item.project.id, item.id)}" title="${esc(item.title)}">${esc(item.title)}</a><span title="${esc(context)}">${esc(context)}</span></div>
-        <div class="thermometer-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" aria-label="${esc(item.title)} progress${has ? '' : ' not set'}"><div class="thermometer-fill" style="width:${pct}%"></div></div>
+        ${thermo(has ? pct : null, `${item.title} progress${has ? '' : ' not set'}`)}
         ${badge(item.status)}<span class="progress-value">${has ? pct + '%' : '—'}</span></div>`;
     }).join('') : '<div class="empty-note">No active work items.</div>';
+  }
+
+  // Blocked and on-hold work items, and work in progress without any update for a while.
+  function renderAttention() {
+    const today = dayNumber(todayIso());
+    const rank = { Blocked: 0, 'On hold': 1, 'In progress': 2 };
+    const rows = state.items.map((item) => {
+      const status = statusKey(item.status);
+      let since = '';
+      for (const u of item.timeline) { if (statusKey(u.status) !== status) break; since = u.start; } // start of the current status
+      const idle = item.last ? today - dayNumber(item.last) : 0;
+      if (status === 'Blocked' || status === 'On hold') return { item, status, since, why: `${status}${since ? ` since ${formatDate(since)}` : ''}` };
+      if (status === 'In progress' && idle >= STALE_DAYS) return { item, status, since: item.last, why: `No update for ${idle} days` };
+      return null;
+    }).filter(Boolean).sort((a, b) => (rank[a.status] - rank[b.status]) || (a.since < b.since ? -1 : a.since > b.since ? 1 : 0));
+    $('attentionCount').textContent = rows.length ? rows.length : '';
+    const shown = state.attentionAll ? rows : rows.slice(0, ATTENTION_SIZE);
+    $('attentionList').innerHTML = rows.length ? shown.map(({ item, status, why }) => `
+      <a class="attention-row" href="${itemHref(item.project.id, item.id)}">
+        <i style="background:${STATUS_COLOR[status]}"></i>
+        <span class="attention-main"><span class="attention-title">${esc(item.title)}</span>
+          <span class="attention-where">${esc(item.project.name)} › ${esc(item.sub.name)}${item.people ? ` · ${esc(item.people)}` : ''}</span></span>
+        <span class="attention-why ${STATUS_CLASS[status] || ''}">${esc(why)}</span>
+        ${item.nextAction ? `<span class="attention-next"><b>Next</b>${esc(plain(item.nextAction))}</span>` : ''}
+      </a>`).join('')
+      + (rows.length > ATTENTION_SIZE ? `<button type="button" class="secondary small" data-attention-more>${state.attentionAll ? 'Show fewer' : `Show all ${rows.length}`}</button>` : '')
+      : `<div class="empty-note">Nothing blocked, on hold or without updates for ${STALE_DAYS} days.</div>`;
   }
 
   function projectTile(p) {
@@ -827,15 +944,55 @@
       <div class="tile-progress"><span>Overall progress</span><strong>${pct === null ? '—' : pct + '%'}</strong></div>
       ${thermo(pct, `${p.name} overall progress`)}
       <div class="tile-legend">${legend || '<span>No work items yet</span>'}</div>
-      <div class="tile-latest">${latest ? `<span>Latest update · ${esc(formatDate(latest.date))}</span><p>${esc(latest.summary)}</p>` : '<span>No updates yet</span>'}</div>
+      <div class="tile-latest">${latest ? `<span>Latest update · ${esc(formatDate(latest.date))}</span><p>${esc(plain(latest.summary))}</p>` : '<span>No updates yet</span>'}</div>
       <div class="tile-foot"><span>${esc(plural(p.subprojects.length, 'subproject'))} · ${esc(plural(p.items.length, 'work item'))}</span><span class="tile-open">Open →</span></div>
     </a>`;
   }
 
   function renderProjectGrid() {
-    $('projectsActions').innerHTML = state.canEdit ? `<button type="button" class="secondary small" data-create="project">${ICON_PLUS}New project</button>` : '';
+    $('projectsActions').innerHTML = editing() ? `<button type="button" class="secondary small" data-create="project">${ICON_PLUS}New project</button>` : '';
     $('projectGrid').innerHTML = state.projects.map(projectTile).join('')
-      || `<div class="panel empty">No projects yet.${state.canEdit ? ' Create the first one with “New project”.' : ''}</div>`;
+      || `<div class="panel empty">No projects yet.${state.canEdit ? ' Switch on “Edit mode” (top right), then use “New project”.' : ''}</div>`;
+  }
+
+  // One update in a list of notes (home page and the project's "Recent updates").
+  function noteItem(u, opts = {}) {
+    const meta = [u.by ? `by ${esc(u.by)}` : '', u.progress !== null ? `${esc(u.progress)}%` : ''].filter(Boolean).join(' · ');
+    return `<li><div class="recent-top"><time datetime="${esc(u.start)}">${esc(stepRange(u))}</time>${badge(u.status)}</div>
+      <a class="recent-item" href="${itemHref(u.project.id, u.item.id)}">${esc(u.item.title)}</a>
+      ${opts.where ? `<div class="recent-where">${esc(u.project.name)} › ${esc(u.item.sub.name)}</div>` : ''}
+      <p>${rich(u.summary)}</p>
+      ${opts.full && u.notes ? `<p class="recent-notes">${rich(u.notes)}</p>` : ''}
+      ${opts.full && u.nextAction ? `<p class="recent-notes"><strong>Next:</strong> ${rich(u.nextAction)}</p>` : ''}
+      ${meta ? `<div class="recent-meta">${meta}</div>` : ''}</li>`;
+  }
+  function haystack(u) {
+    if (u.search === undefined) {
+      u.search = fold([u.summary, u.notes, u.nextAction, u.by, u.status, u.item.title, u.item.sub.name, u.project.name, u.start, formatDate(u.start)].join(' \n '));
+    }
+    return u.search;
+  }
+  // Home page: the latest notes of all projects, or the notes that match the search.
+  function renderNotes() {
+    const terms = fold(state.query).split(/\s+/).filter(Boolean);
+    const all = state.updates.slice().sort(byDateDesc);
+    $('notesTitle').textContent = terms.length ? 'Search results' : 'Latest notes';
+    if (!terms.length) {
+      $('notesCount').textContent = all.length ? all.length : '';
+      $('notesCount').title = `${plural(all.length, 'update')} in all`;
+      $('notesList').innerHTML = all.length
+        ? `<ol class="recent-list">${all.slice(0, NOTES_SIZE).map((u) => noteItem(u, { where: true })).join('')}</ol>
+           ${all.length > NOTES_SIZE ? `<p class="notes-hint">Showing the latest ${NOTES_SIZE} of ${all.length}: search to find older ones.</p>` : ''}`
+        : '<p class="empty-note">No updates yet.</p>';
+      return;
+    }
+    const found = all.filter((u) => terms.every((t) => haystack(u).includes(t)));
+    $('notesCount').textContent = found.length;
+    $('notesCount').title = plural(found.length, 'matching update');
+    $('notesList').innerHTML = found.length
+      ? `<ol class="recent-list">${found.slice(0, SEARCH_LIMIT).map((u) => noteItem(u, { where: true, full: true })).join('')}</ol>
+         ${found.length > SEARCH_LIMIT ? `<p class="notes-hint">Showing ${SEARCH_LIMIT} of ${found.length}: add a word to narrow the search.</p>` : ''}`
+      : `<p class="empty-note">No update contains “${esc(state.query.trim())}”.</p>`;
   }
 
   /* ---------- rendering: project page ---------- */
@@ -845,8 +1002,7 @@
     const box = $('projectView');
     if (!p) {
       document.title = BASE_TITLE;
-      box.innerHTML = `<nav class="crumbs" aria-label="Breadcrumb"><a href="#/">← All projects</a></nav>
-        <div class="panel empty">This project does not exist (any more). Go back to <a href="#/">all projects</a>.</div>`;
+      box.innerHTML = '<div class="panel empty">This project does not exist (any more). Go back to <a href="#/">all projects</a>.</div>';
       return;
     }
     document.title = `${p.name} · ${BASE_TITLE}`;
@@ -854,11 +1010,12 @@
     const pct = avgPct(p.items);
     const done = p.items.filter((i) => DONE.includes(i.status)).length;
     const people = [p.lead ? `Lead: ${esc(p.lead)}` : '', p.team ? `Team: ${esc(p.team)}` : ''].filter(Boolean).join(' · ');
-    const heroActions = state.canEdit ? `<div class="hero-actions">
-        ${p.items.length ? `<button type="button" data-log-project="${esc(p.id)}">${ICON_PLUS}Log an update</button>` : ''}
-        <button type="button" class="secondary" data-create="subproject" data-project="${esc(p.id)}">${ICON_PLUS}Add subproject</button></div>` : '';
+    const heroButtons = [
+      state.canEdit && p.items.length ? `<button type="button" data-log-project="${esc(p.id)}">${ICON_PLUS}Log an update</button>` : '',
+      editing() ? `<button type="button" class="secondary" data-create="subproject" data-project="${esc(p.id)}">${ICON_PLUS}Add subproject</button>` : ''
+    ].join('');
+    const heroActions = heroButtons ? `<div class="hero-actions">${heroButtons}</div>` : '';
     box.innerHTML = `
-      <nav class="crumbs" aria-label="Breadcrumb"><a href="#/">← All projects</a><span aria-hidden="true">/</span><span>${esc(p.name)}</span></nav>
       <section class="panel hero" aria-labelledby="heroTitle">
         <div class="hero-grid">
           <div class="hero-info">
@@ -879,7 +1036,7 @@
       <div class="project-columns">
         <div class="work-column">
           <div class="section-title"><h2>Work items</h2>${filterControl()}</div>
-          ${p.subprojects.length ? p.subprojects.map(subBlock).join('') : `<div class="panel empty">No subprojects yet.${state.canEdit ? ' Use “Add subproject” above.' : ''}</div>`}
+          ${p.subprojects.length ? p.subprojects.map(subBlock).join('') : `<div class="panel empty">No subprojects yet.${state.canEdit ? ' Switch on “Edit mode” (top right), then use “Add subproject”.' : ''}</div>`}
         </div>
         <aside class="recent-column">${recentPanel(p)}</aside>
       </div>`;
@@ -920,7 +1077,7 @@
       const steps = chronological.map((u, k) => {
         const left = pos(u.start);
         const width = Math.max(pos(stepEnd(u)) - left, 0.7);
-        const tip = `${stepRange(u)} · ${u.status}${u.progress !== null ? ` · ${u.progress}%` : ''}${u.by ? ` · ${u.by}` : ''}\n${u.summary}`;
+        const tip = `${stepRange(u)} · ${u.status}${u.progress !== null ? ` · ${u.progress}%` : ''}${u.by ? ` · ${u.by}` : ''}\n${plain(u.summary)}`;
         const color = STATUS_COLOR[statusKey(u.status)];
         return `<span class="tl-seg${u.end ? '' : ' open'}" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%;--c:${color}" title="${esc(tip)}"></span>`
           + `<span class="tl-dot${k === chronological.length - 1 ? ' last' : ''}" style="left:${left.toFixed(2)}%;--c:${color}" title="${esc(tip)}"></span>`;
@@ -943,11 +1100,12 @@
   function subBlock(s) {
     const pct = avgPct(s.items);
     const visible = s.items.filter(matchesFilter);
-    const addItem = state.canEdit ? `<button type="button" class="secondary small" data-create="workItem" data-project="${esc(s.project.id)}" data-sub="${esc(s.id)}">${ICON_PLUS}Work item</button>` : '';
+    const addItem = editing() ? `<button type="button" class="secondary small" data-create="workItem" data-project="${esc(s.project.id)}" data-sub="${esc(s.id)}">${ICON_PLUS}Work item</button>` : '';
     const meta = [s.lead ? `Lead: ${esc(s.lead)}` : '', esc(plural(s.items.length, 'work item')), pct !== null ? `${pct}% overall` : ''].filter(Boolean).join(' · ');
     return `<section class="sub-block" id="${esc(subDomId(s))}">
       <div class="sub-block-head">
         <div class="sub-block-info"><h3>${esc(s.name)}</h3><div class="sub-block-meta">${meta}</div>
+          ${s.items.length ? `<div class="sub-meter">${stackMeter(s.items, `${s.name} overall progress`)}</div>` : ''}
           ${s.objective ? (s.objective.length > 170
             ? `<p class="sub-block-objective clamp">${rich(s.objective)}</p><button type="button" class="linklike more-link" data-more aria-expanded="false">more</button>`
             : `<p class="sub-block-objective">${rich(s.objective)}</p>`) : ''}</div>
@@ -968,7 +1126,7 @@
       i.start ? `started ${esc(formatDate(i.start))}` : 'not started yet',
       i.end ? `finished ${esc(formatDate(i.end))}` : (i.timeline.length ? `current step since ${esc(formatDate(i.timeline[0].start))}` : '')
     ].filter(Boolean).join(' · ');
-    const toggleLabel = `${open ? 'Hide' : 'Show'} ${plural(i.timeline.length, 'update')}${i.description ? ' and description' : ''}`;
+    const toggleLabel = `${plural(i.timeline.length, 'update')}${i.description ? ' and description' : ''}`;
     return `<article class="item-row${open ? ' open' : ''}" id="${esc(itemDomId(i))}" data-key="${esc(key)}"${matchesFilter(i) ? '' : ' hidden'}>
       <div class="item-top">
         <div class="item-main">
@@ -978,11 +1136,11 @@
         </div>
         <div class="item-progress">
           <div class="item-progress-top">${badge(i.status)}<strong>${show ? pct + '%' : '—'}</strong></div>
-          ${thermo(show ? pct : null, `${i.title} progress`)}
+          ${meter(show ? pct : null, `${i.title} progress`, i.status)}
         </div>
       </div>
       <div class="item-bar">
-        <button type="button" class="linklike toggle" data-toggle="${esc(key)}" aria-expanded="${open}" data-label-open="Hide ${esc(plural(i.timeline.length, 'update'))}${i.description ? ' and description' : ''}" data-label-closed="Show ${esc(plural(i.timeline.length, 'update'))}${i.description ? ' and description' : ''}">${esc(toggleLabel)}</button>
+        <button type="button" class="toggle" data-toggle="${esc(key)}" aria-expanded="${open}">${esc(toggleLabel)}</button>
         <span class="item-tools">${state.canEdit ? `<button type="button" class="secondary small" data-log="${esc(key)}">${ICON_PLUS}Log update</button>` : ''}${actionButtons('workItem', key, 'work item ' + i.title)}</span>
       </div>
       <div class="item-details"${open ? '' : ' hidden'}>
@@ -993,7 +1151,7 @@
   }
 
   function updateEntry(u) {
-    return `<div class="entry${state.canEdit ? ' editable' : ''}">${actionButtons('update', u.uid, `update of ${formatDate(u.date)}`)}<div class="entry-head"><strong><time datetime="${esc(u.start)}">${esc(stepRange(u))}</time></strong>${badge(u.status)}
+    return `<div class="entry${editing() ? ' editable' : ''}" style="--c:${STATUS_COLOR[statusKey(u.status)]}">${actionButtons('update', u.uid, `update of ${formatDate(u.date)}`)}<div class="entry-head"><strong><time datetime="${esc(u.start)}">${esc(stepRange(u))}</time></strong>${badge(u.status)}
       ${u.by ? `<span class="muted">· ${esc(u.by)}</span>` : ''}${u.progress !== null ? `<span class="muted">· ${esc(u.progress)}%</span>` : ''}</div>
       ${u.summary ? `<p>${rich(u.summary)}</p>` : ''}${u.notes ? `<p class="notes"><strong>Notes:</strong> ${rich(u.notes)}</p>` : ''}
       ${u.nextAction ? `<p class="next"><strong>Next action:</strong> ${rich(u.nextAction)}</p>` : ''}</div>`;
@@ -1002,12 +1160,7 @@
   function recentPanel(p) {
     const all = p.updates.slice().sort(byDateDesc);
     const shown = state.recentAll ? all : all.slice(0, RECENT_SIZE);
-    const entries = shown.map((u) => {
-      const meta = [u.by ? `by ${esc(u.by)}` : '', u.progress !== null ? `${esc(u.progress)}%` : ''].filter(Boolean).join(' · ');
-      return `<li><div class="recent-top"><time datetime="${esc(u.start)}">${esc(stepRange(u))}</time>${badge(u.status)}</div>
-        <a class="recent-item" href="${itemHref(p.id, u.item.id)}">${esc(u.item.title)}</a>
-        <p>${rich(u.summary)}</p>${meta ? `<div class="recent-meta">${meta}</div>` : ''}</li>`;
-    }).join('');
+    const entries = shown.map((u) => noteItem(u)).join('');
     return `<section class="panel recent" aria-labelledby="recentTitle">
       <div class="panel-head"><h3 id="recentTitle">Recent updates</h3><span class="count">${all.length}</span></div>
       ${all.length ? `<ol class="recent-list">${entries}</ol>` : '<p class="empty-note">No updates yet.</p>'}
@@ -1020,9 +1173,7 @@
     if (open) state.expanded.add(key); else state.expanded.delete(key);
     row.classList.toggle('open', open);
     row.querySelector('.item-details').hidden = !open;
-    const button = row.querySelector('[data-toggle]');
-    button.setAttribute('aria-expanded', String(open));
-    button.textContent = open ? button.dataset.labelOpen : button.dataset.labelClosed;
+    row.querySelector('[data-toggle]').setAttribute('aria-expanded', String(open));
   }
 
   /* ---------- forms and dialogs ---------- */
@@ -1124,7 +1275,19 @@
   function setUpdateDefaults(item) {
     const f = $('updateForm').elements;
     f.status.value = item.status === 'To do' || !ITEM_STATUSES.includes(item.status) ? 'In progress' : item.status;
-    f.progress.placeholder = Number.isFinite(item.progress) ? `Currently ${item.progress}` : 'Optional';
+    f.progress.value = Number.isFinite(item.progress) ? item.progress : ''; // starts from the current progress
+    syncProgressRange();
+  }
+  // the slider and the number box show the same progress; an empty box = no progress given (slider dimmed)
+  function syncProgressRange() {
+    const box = $('fProgress');
+    const range = $('fProgressRange');
+    const n = Number(box.value);
+    range.value = box.value.trim() !== '' && Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : 0;
+    range.classList.toggle('unset', box.value.trim() === '');
+  }
+  function statusChips() {
+    return ITEM_STATUSES.map((s) => `<label class="chip" style="--c:${STATUS_COLOR[s]}"><input type="radio" name="status" value="${esc(s)}"${s === ITEM_STATUSES[0] ? ' required' : ''}><span><i></i>${esc(s)}</span></label>`).join('');
   }
   function openUpdateDialog(item, update, project) {
     dialogItem = item;
@@ -1149,10 +1312,10 @@
       f.status.value = ITEM_STATUSES.includes(update.status) ? update.status : 'In progress';
       f.summary.value = update.summary;
       f.progress.value = update.progress === null ? '' : update.progress;
+      syncProgressRange();
       f.by.value = update.by;
       f.nextAction.value = update.nextAction;
       f.notes.value = update.notes;
-      f.progress.placeholder = 'Optional';
     } else {
       f.start.value = todayIso();
       f.end.value = '';
@@ -1220,7 +1383,9 @@
     state.problems = [];
     state.expanded = new Set();
     ['alerts', 'activeList', 'projectGrid', 'projectsActions', 'projectView', 'statusLegend', 'account', 'headerMeta'].forEach((id) => { $(id).innerHTML = ''; });
-    ['statTotal', 'statDone', 'statBlocked', 'statActive'].forEach((id) => { $(id).textContent = '0'; });
+    ['attentionList', 'attentionCount', 'notesList', 'notesCount', 'crumbs'].forEach((id) => { $(id).innerHTML = ''; });
+    $('statTotal').textContent = '0';
+    state.query = ''; $('noteSearch').value = ''; state.attentionAll = false; state.recentAll = false;
     $('statusRing').style.background = '';
     document.title = BASE_TITLE;
   }
@@ -1397,6 +1562,10 @@
       more.setAttribute('aria-expanded', String(open));
       return;
     }
+    const code = t.closest('code.copyable');
+    if (code) { copyText(code.textContent); return; }
+    if (t.closest('#editToggle')) { setEditMode(!state.editMode); return; }
+    if (t.closest('[data-attention-more]')) { state.attentionAll = !state.attentionAll; renderAttention(); return; }
     if (t.closest('#signOut')) { signOut(); return; }
     if (t.closest('#viewAccessOpen')) { openViewAccessDialog(); return; }
     if (state.busy && t.closest('[data-create],[data-log],[data-log-project],[data-edit],[data-delete]')) return;
@@ -1448,6 +1617,14 @@
     $('viewAccessForm').addEventListener('submit', onViewAccessSubmit);
     $('vaCopy').addEventListener('click', copyViewAccess);
     $('updateForm').addEventListener('submit', onUpdateSubmit);
+    $('fStatusChips').innerHTML = statusChips();
+    $('fStatusChips').addEventListener('change', () => {
+      // a finished work item is at 100%
+      if (DONE.includes($('updateForm').elements.status.value)) { $('fProgress').value = 100; syncProgressRange(); }
+    });
+    $('fProgressRange').addEventListener('input', () => { $('fProgress').value = $('fProgressRange').value; syncProgressRange(); });
+    $('fProgress').addEventListener('input', syncProgressRange);
+    $('noteSearch').addEventListener('input', () => { state.query = $('noteSearch').value; renderNotes(); });
     $('editForm').addEventListener('submit', onEntitySubmit);
     $('fItem').addEventListener('change', () => {
       const item = dialogProject && dialogProject.itemsById.get($('fItem').value);
@@ -1463,6 +1640,7 @@
   }
 
   function init() {
+    try { state.editMode = localStorage.getItem(EDIT_KEY) === '1'; } catch (err) { state.editMode = false; }
     bindStaticEvents();
     $('repoName').textContent = CONFIG.dataRepository || '(not set)';
     if (!/^[\w.-]+\/[\w.-]+$/.test(CONFIG.dataRepository)) {
