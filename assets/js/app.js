@@ -78,6 +78,7 @@
     board: null,              // { data, sha } of data/board.json ({ notes: [] } while the file does not exist)
     notes: [], notesById: new Map(),
     boardPast: new Set(),     // noticeboard sections whose past notes are shown
+    lastChange: null,         // Date of the latest commit that changed data/ (header "Last update")
     files: new Map(),         // project id -> { data, sha }
     loadProblems: [], problems: [],
     projects: [], items: [], updates: [],
@@ -356,6 +357,11 @@
 
   async function loadAll() {
     const boardRead = readJson(BOARD_PATH).then((value) => ({ value }), (error) => ({ error }));
+    const lastChangeRead = api('GET', `${repoUrl()}/commits?sha=${encodeURIComponent(CONFIG.branch)}&path=data&per_page=1`)
+      .then((commits) => {
+        const date = Array.isArray(commits) && commits[0] && commits[0].commit && commits[0].commit.committer && commits[0].commit.committer.date;
+        return date && !Number.isNaN(Date.parse(date)) ? new Date(date) : null;
+      }, () => null); // not available: the header falls back to the dates in the data
     const site = await readJson(SITE_PATH);
     state.site = site;
     const ids = siteProjectIds(false);
@@ -379,6 +385,7 @@
       }
     }
     state.board = board.value || { data: { notes: [] }, sha: '' }; // no file yet: an empty noticeboard
+    state.lastChange = await lastChangeRead;
     state.files = files;
     state.loadProblems = loadProblems;
     rebuild();
@@ -961,10 +968,21 @@
       (<a href="${esc(githubUrl('GUIDE.md'))}" target="_blank" rel="noopener">guide</a>). The repository's <strong>Actions</strong> tab lists every problem.</p><ul>${items}</ul></div>`;
   }
 
+  // "Last update" = the last time the project data or the noticeboard was changed (from GitHub's history);
+  // without it, the most recent date found in the data.
   function renderHeaderMeta() {
-    const last = state.updates.reduce((max, u) => (u.date > max ? u.date : max), '');
     const parts = [];
-    if (last) parts.push(`Last update: <time datetime="${esc(last)}">${esc(formatDate(last))}</time>`);
+    const changed = state.lastChange;
+    if (changed) {
+      const day = `${changed.getFullYear()}-${String(changed.getMonth() + 1).padStart(2, '0')}-${String(changed.getDate()).padStart(2, '0')}`;
+      const time = `${String(changed.getHours()).padStart(2, '0')}:${String(changed.getMinutes()).padStart(2, '0')}`;
+      parts.push(`Last update: <time datetime="${esc(changed.toISOString())}" title="Last change to the project data or the noticeboard">${esc(formatDate(day))} at ${esc(time)}</time>`);
+    } else {
+      const today = todayIso();
+      const dates = [...state.updates.flatMap((u) => [u.start, u.end || '']), ...state.notes.map((n) => n.posted)].filter((d) => d && d <= today);
+      const last = dates.reduce((max, d) => (d > max ? d : max), '');
+      if (last) parts.push(`Last update: <time datetime="${esc(last)}">${esc(formatDate(last))}</time>`);
+    }
     parts.push(plural(state.projects.length, 'project'), plural(state.items.length, 'work item'), plural(state.updates.length, 'update'));
     $('headerMeta').innerHTML = parts.join(' · ');
   }
@@ -1531,7 +1549,7 @@
     $('viewError').textContent = where === 'view' ? (message || '') : '';
   }
   function clearData() {
-    state.site = null; state.board = null; state.files = new Map(); state.loadProblems = []; state.boardPast = new Set();
+    state.site = null; state.board = null; state.files = new Map(); state.loadProblems = []; state.boardPast = new Set(); state.lastChange = null;
     rebuild();
     state.problems = [];
     state.expanded = new Set();
