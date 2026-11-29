@@ -30,7 +30,8 @@
    - a work item's status is the status of its latest update (by date; for the same date, the one later
      in the file wins), its progress is the latest update that has a number, its next action comes from
      the latest update. A work item without updates is "To do".
-   - a project's status is derived from its work items.
+   - a project's status is the one chosen in its edit dialog ("status" in its file); on "Automatic" (no "status")
+     it is derived from its work items.
    - "overall progress" of a project or subproject = average of its work items, where Completed and
      Extended count as 100% and a work item without a progress value counts as 0%. */
 (function () {
@@ -45,6 +46,8 @@
 
   // Keep in sync with tools/validate_data.py in the data repository
   const ITEM_STATUSES = ['To do', 'In progress', 'On hold', 'Blocked', 'Completed', 'Extended'];
+  // A project's own status, chosen in edit mode (optional: without it, projectStatus() works it out from the work items)
+  const PROJECT_STATUSES = ['Not started', 'In progress', 'On hold', 'Blocked', 'Completed'];
   // Pink is the brand and action colour; every status has its own colour (defined in style.css).
   const STATUS_COLOR = {
     'To do': 'var(--todo)', 'In progress': 'var(--blue)', 'On hold': 'var(--amber)',
@@ -106,6 +109,7 @@
   const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
   const statusKey = (status) => (ITEM_STATUSES.includes(status) ? status : 'To do');
   const badge = (status) => `<span class="badge ${STATUS_CLASS[status] || ''}">${esc(status)}</span>`;
+  const projectBadge = (p) => `<span class="badge ${STATUS_CLASS[p.status] || ''}" title="${p.chosenStatus ? 'Project status chosen by the team' : 'Worked out from the work items'}">${esc(p.status)}</span>`;
   const clone = (v) => JSON.parse(JSON.stringify(v));
 
   function isValidDate(value) {
@@ -443,6 +447,9 @@
       id: fileId, file, order, name: text(raw.name) || fileId, objective: text(raw.objective),
       lead: text(raw.lead), team: text(raw.team), subprojects: [], items: [], updates: [], itemsById: new Map(), subsById: new Map()
     };
+    const chosen = text(raw.status);
+    project.chosenStatus = PROJECT_STATUSES.find((s) => s.toLowerCase() === chosen.toLowerCase()) || '';
+    if (chosen && !project.chosenStatus) problem(file, `"status" ${JSON.stringify(raw.status)} must be one of: ${PROJECT_STATUSES.join(', ')}, or be left out to work it out from the work items.`);
     const subIds = new Set();
     list(raw.subprojects).forEach((rawSub, si) => {
       if (!isObject(rawSub)) { problem(file, `subproject #${si + 1} is not an object { ... }.`); return; }
@@ -507,7 +514,8 @@
       state.updatesByUid.set(update.uid, update);
     });
     project.items.forEach(deriveItem);
-    project.status = projectStatus(project.items);
+    project.autoStatus = projectStatus(project.items);
+    project.status = project.chosenStatus || project.autoStatus;
     project.lastDate = project.updates.reduce((max, u) => (u.date > max ? u.date : max), '');
     return project;
   }
@@ -574,6 +582,7 @@
     if (!isObject(d)) return ['the file must contain one project object'];
     if (d.id !== fileId) errs.push(`"id" must be "${fileId}"`);
     if (!text(d.name)) errs.push('the project needs a name');
+    if (d.status !== undefined && !PROJECT_STATUSES.includes(d.status)) errs.push('the project status is unknown');
     if (!Array.isArray(d.subprojects)) errs.push('"subprojects" must be a list');
     if (!Array.isArray(d.updates)) errs.push('"updates" must be a list');
     const subIds = new Set();
@@ -648,8 +657,10 @@
   // Same field order as the existing files, with "updates" always last.
   function canonProject(d) {
     if (!isObject(d)) return d;
-    const out = { id: d.id, name: d.name, objective: d.objective === undefined ? '' : d.objective, lead: d.lead === undefined ? '' : d.lead, team: d.team === undefined ? '' : d.team };
-    Object.keys(d).forEach((k) => { if (!['id', 'name', 'objective', 'lead', 'team', 'subprojects', 'updates'].includes(k)) out[k] = d[k]; });
+    const out = { id: d.id, name: d.name };
+    if (d.status !== undefined) out.status = d.status; // chosen project status (absent = automatic)
+    Object.assign(out, { objective: d.objective === undefined ? '' : d.objective, lead: d.lead === undefined ? '' : d.lead, team: d.team === undefined ? '' : d.team });
+    Object.keys(d).forEach((k) => { if (!['id', 'name', 'status', 'objective', 'lead', 'team', 'subprojects', 'updates'].includes(k)) out[k] = d[k]; });
     out.subprojects = d.subprojects === undefined ? [] : d.subprojects;
     out.updates = d.updates === undefined ? [] : d.updates;
     return out;
@@ -731,12 +742,16 @@
         try { await readFile(projectPath(id)); taken.add(id); id = uniqueId(f.name, taken); }
         catch (err) { if (err instanceof ApiError && err.status === 404) break; throw err; }
       }
-      const data = canonProject({ id, name: f.name, objective: f.objective, lead: f.lead, team: f.team, subprojects: [], updates: [] });
+      const data = canonProject({ id, name: f.name, status: f.status || undefined, objective: f.objective, lead: f.lead, team: f.team, subprojects: [], updates: [] });
       await writeJson(projectPath(id), data, '', `Add project "${f.name}" (dashboard)`);
       await saveSite((s) => { s.projects = list(s.projects).filter((x) => x !== id).concat(id); return s; }, `Show project "${f.name}" on the dashboard`);
       return id;
     },
-    editProject: (p, f) => saveProject(p.id, (d) => Object.assign(d, { name: f.name, lead: f.lead, objective: f.objective, team: f.team }), `Edit project "${f.name}" (dashboard)`),
+    editProject: (p, f) => saveProject(p.id, (d) => {
+      Object.assign(d, { name: f.name, lead: f.lead, objective: f.objective, team: f.team });
+      if (f.status) d.status = f.status; else delete d.status; // "Automatic" = no status in the file
+      return d;
+    }, `Edit project "${f.name}" (dashboard)`),
     async deleteProject(p) {
       await saveSite((s) => { s.projects = list(s.projects).filter((x) => x !== p.id); return s; }, `Remove project "${p.name}" from the dashboard`);
       try {
@@ -1063,7 +1078,7 @@
     const latest = p.updates.slice().sort(byDateDesc)[0];
     const legend = ITEM_STATUSES.filter((s) => counts[s]).map((s) => `<span><i style="background:${STATUS_COLOR[s]}"></i>${counts[s]} ${esc(s.toLowerCase())}</span>`).join('');
     return `<a class="project-tile" href="${projectHref(p.id)}" data-project-tile="${esc(p.id)}">
-      <div class="tile-head"><h3>${esc(p.name)}</h3>${badge(p.status)}</div>
+      <div class="tile-head"><h3>${esc(p.name)}</h3>${projectBadge(p)}</div>
       ${p.lead ? `<div class="tile-lead">Lead: ${esc(p.lead)}</div>` : ''}
       <div class="tile-progress"><span>Overall progress</span><strong>${pct === null ? '—' : pct + '%'}</strong></div>
       ${thermo(pct, `${p.name} overall progress`)}
@@ -1162,7 +1177,7 @@
       <section class="panel hero" aria-labelledby="heroTitle">
         <div class="hero-grid">
           <div class="hero-info">
-            <div class="hero-title"><h2 id="heroTitle">${esc(p.name)}</h2>${badge(p.status)}${actionButtons('project', p.id, 'project ' + p.name)}</div>
+            <div class="hero-title"><h2 id="heroTitle">${esc(p.name)}</h2>${projectBadge(p)}${actionButtons('project', p.id, 'project ' + p.name)}</div>
             ${people ? `<div class="hero-people">${people}</div>` : ''}
             ${p.objective ? `<p class="hero-objective">${rich(p.objective)}</p>` : ''}
           </div>
@@ -1333,8 +1348,18 @@
   };
   const projectFields = (p = {}) => field('name', 'Project name', p.name, { required: true, max: 140, placeholder: 'e.g. Fairing aerodynamics' })
     + field('lead', 'Project lead', p.lead, { max: 120, placeholder: 'Who coordinates this project' })
+    + projectStatusField(p)
     + area('objective', 'Objective / scope', p.objective, { max: 1500, placeholder: 'CFD study objective, component, or scenario to analyse' })
     + field('team', 'Team members', p.team, { max: 250, placeholder: 'Names separated by commas', full: true });
+  // "Automatic" (empty value) = worked out from the work items; any other choice is saved as the project's "status"
+  function projectStatusField(p) {
+    const chosen = p.chosenStatus || '';
+    const options = [['', p.autoStatus ? `Automatic · now ${p.autoStatus}` : 'Automatic', 'var(--pink)']]
+      .concat(PROJECT_STATUSES.map((s) => [s, s, STATUS_COLOR[s] || 'var(--todo)']));
+    const chips = options.map(([value, label, color]) => `<label class="chip" style="--c:${color}"><input type="radio" name="status" value="${esc(value)}"${value === chosen ? ' checked' : ''}><span>${value ? '<i></i>' : ''}${esc(label)}</span></label>`).join('');
+    return `<fieldset class="full status-field"><legend>Project status</legend><div class="status-chips">${chips}</div>
+      <p class="field-hint hint-after">Automatic works it out from the work items (for example Blocked as soon as one work item is blocked). Choose a status to show that one instead.</p></fieldset>`;
+  }
   const subFields = (s = {}) => field('name', 'Subproject name', s.name, { required: true, max: 140, placeholder: 'e.g. Diffuser optimisation' })
     + field('lead', 'Lead', s.lead, { max: 120, placeholder: 'Name' })
     + area('objective', 'Objective / scope', s.objective, { max: 1500, placeholder: 'What will this workstream focus on?' });
