@@ -18,7 +18,8 @@
      #/project/<id>             one project: progress, activity timeline, work items, recent updates
      #/project/<id>/<itemId>    same, opened on one work item
 
-   Team members can always log updates; "Edit mode" (top right) shows the buttons to add, rename and delete.
+   Nothing can be changed while "Edit mode" (top right) is off: switching it on shows the buttons to log updates,
+   post noticeboard notes, add, rename and delete.
    Notes keep their line breaks; lines starting with "- " become a list; `back-ticks` mark a path or command
    (click to copy); links become clickable.
 
@@ -92,7 +93,7 @@
     editMode: false           // team members: show the add / edit / delete buttons
   };
   const $ = (id) => document.getElementById(id);
-  // Logging an update is always available to team members; adding, renaming and deleting only in edit mode.
+  // Every change (logging an update, posting a note, adding, renaming, deleting) is possible only in edit mode.
   const canUseEditMode = () => state.canEdit && !state.viewer; // signed in with a token that can write
   const editing = () => canUseEditMode() && state.editMode;
 
@@ -931,7 +932,7 @@
     state.editMode = on;
     try { localStorage.setItem(EDIT_KEY, on ? '1' : '0'); } catch (err) { /* storage unavailable */ }
     render();
-    if (on) toast('Edit mode: you can now add, rename and delete projects, subprojects, work items, updates and notes.', 'ok');
+    if (on) toast('Edit mode: you can now log updates, post notes, and add, rename and delete projects, subprojects, work items, updates and notes.', 'ok');
   }
 
   // Pink-to-green gradient bar with quarter marks: the home page and the overall bar at the top of a project.
@@ -1102,7 +1103,7 @@
       const open = state.boardPast.has(sec.id);
       return `<section class="board-col" aria-labelledby="board-${sec.id}">
         <div class="board-head">${sec.icon}<h3 id="board-${sec.id}">${esc(sec.name)}</h3>${current.length ? `<span class="count">${current.length}</span>` : ''}
-          ${team ? `<button type="button" class="secondary small board-add" data-create="note" data-section="${sec.id}" title="Post a note in ${esc(sec.name)}">${ICON_PLUS}Add</button>` : ''}</div>
+          ${editing() ? `<button type="button" class="secondary small board-add" data-create="note" data-section="${sec.id}" title="Post a note in ${esc(sec.name)}">${ICON_PLUS}Add</button>` : ''}</div>
         ${current.length ? current.map(noteCard).join('') : `<p class="empty-note board-empty">${esc(sec.empty)}</p>`}
         ${past.length ? `<button type="button" class="toggle board-past" data-board-past="${sec.id}" aria-expanded="${open}">${esc(plural(past.length, 'past ' + sec.noun))}</button>
           <div class="board-past-list"${open ? '' : ' hidden'}>${past.map(noteCard).join('')}</div>` : ''}
@@ -1153,7 +1154,7 @@
     const done = p.items.filter((i) => DONE.includes(i.status)).length;
     const people = [p.lead ? `Lead: ${esc(p.lead)}` : '', p.team ? `Team: ${esc(p.team)}` : ''].filter(Boolean).join(' · ');
     const heroButtons = [
-      state.canEdit && p.items.length ? `<button type="button" data-log-project="${esc(p.id)}">${ICON_PLUS}Log an update</button>` : '',
+      editing() && p.items.length ? `<button type="button" data-log-project="${esc(p.id)}">${ICON_PLUS}Log an update</button>` : '',
       editing() ? `<button type="button" class="secondary" data-create="subproject" data-project="${esc(p.id)}">${ICON_PLUS}Add subproject</button>` : ''
     ].join('');
     const heroActions = heroButtons ? `<div class="hero-actions">${heroButtons}</div>` : '';
@@ -1283,7 +1284,7 @@
       </div>
       <div class="item-bar">
         <button type="button" class="toggle" data-toggle="${esc(key)}" aria-expanded="${open}">${esc(toggleLabel)}</button>
-        <span class="item-tools">${state.canEdit ? `<button type="button" class="secondary small" data-log="${esc(key)}">${ICON_PLUS}Log update</button>` : ''}${actionButtons('workItem', key, 'work item ' + i.title)}</span>
+        <span class="item-tools">${editing() ? `<button type="button" class="secondary small" data-log="${esc(key)}">${ICON_PLUS}Log update</button>` : ''}${actionButtons('workItem', key, 'work item ' + i.title)}</span>
       </div>
       <div class="item-details"${open ? '' : ' hidden'}>
         ${i.description ? `<p class="work-desc">${rich(i.description)}</p>` : ''}
@@ -1746,12 +1747,13 @@
     }
     if (t.closest('#signOut')) { signOut(); return; }
     if (t.closest('#viewAccessOpen')) { openViewAccessDialog(); return; }
-    if (state.busy && t.closest('[data-create],[data-log],[data-log-project],[data-edit],[data-delete]')) return;
+    // every button that changes something works only in edit mode (and not while a save is running)
+    if ((state.busy || !editing()) && t.closest('[data-create],[data-log],[data-log-project],[data-edit],[data-delete]')) return;
     const create = t.closest('[data-create]');
     if (create) {
       const kind = create.dataset.create;
       const p = state.projectsById.get(create.dataset.project);
-      if (kind === 'note' && canUseEditMode()) openEntityDialog('note', 'create', null, create.dataset.section);
+      if (kind === 'note') openEntityDialog('note', 'create', null, create.dataset.section);
       else if (kind === 'project') openEntityDialog('project', 'create');
       else if (kind === 'subproject' && p) openEntityDialog('subproject', 'create', null, p);
       else if (kind === 'workItem' && p && p.subsById.get(create.dataset.sub)) openEntityDialog('workItem', 'create', null, p.subsById.get(create.dataset.sub));
