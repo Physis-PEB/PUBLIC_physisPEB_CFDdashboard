@@ -12,10 +12,10 @@
   <link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml">
   <!-- ?v= = version of the page. Browsers keep these files for up to 10 minutes: after changing style.css or app.js,
        change the version here too, so that a browser never mixes a new page with an old script or style. -->
-  <link rel="stylesheet" href="assets/css/style.css?v=2026-11-28.4">
-  <script src="config.js?v=2026-11-28.4"></script>
+  <link rel="stylesheet" href="assets/css/style.css?v=2026-12-01.1">
+  <script src="config.js?v=2026-12-01.1"></script>
   <script src="view-access.js"></script>
-  <script src="assets/js/app.js?v=2026-11-28.4" defer></script>
+  <script src="assets/js/app.js?v=2026-12-01.1" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -44,7 +44,7 @@
       <div class="connect-option" id="viewOption" hidden>
         <h3>View only</h3>
         <p class="muted">For colleagues of other departments: enter the password you received from the CFD team.
-          You can see all projects and updates, but you cannot change anything.</p>
+          You can see all projects and updates, and ask questions or make requests, but you cannot change anything.</p>
         <form id="viewForm" class="connect-form">
           <div>
             <label for="viewPassword">Password</label>
@@ -73,7 +73,8 @@
             <li>On GitHub open <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token</a>.</li>
             <li>Give it a name (e.g. <em>CFD dashboard</em>) and an expiration, for example one year. When it expires, create a new one.</li>
             <li><strong>Resource owner:</strong> the owner of the data repository. <strong>Repository access:</strong> <em>Only select repositories</em>, then choose the data repository.</li>
-            <li><strong>Permissions:</strong> give <em>Contents</em> the access <em>Read and write</em>.</li>
+            <li><strong>Permissions:</strong> give <em>Contents</em> the access <em>Read and write</em>, and <em>Issues</em> the access
+              <em>Read and write</em> (for <em>Questions and requests</em>).</li>
             <li>Generate the token, copy it and paste it above.</li>
           </ol>
           <p class="muted">If the data repository belongs to another person's personal account, GitHub does not let fine-grained tokens reach it.
@@ -218,7 +219,8 @@
           <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">fine-grained token</a>:
           name <em>CFD dashboard: view only</em>, an expiration (for example one year), <strong>Repository access:</strong>
           <em>Only select repositories</em> → <code id="vaRepo"></code>, <strong>Permissions:</strong> <em>Contents</em> →
-          <strong>Read-only</strong>, nothing else.</li>
+          <strong>Read-only</strong> and <em>Issues</em> → <strong>Read and write</strong> (so that viewers can post in
+          <em>Questions and requests</em>), nothing else.</li>
         <li>Paste the token below, choose the password you will give to the other departments, and click <strong>Generate</strong>.
           The page checks that the token can read the data and <em>cannot</em> change it.</li>
         <li>Copy the result into <span id="vaFileLink"><code>view-access.js</code> of the dashboard repository</span> on GitHub
@@ -235,6 +237,9 @@
           read all project data, so give it only to the people who should see it.</p>
       </div>
       <p class="connect-error" id="vaError" role="alert"></p>
+      <p class="va-warn" id="vaWarn" role="status" hidden>This token works, but it cannot post questions: view-only visitors will read
+        <em>Questions and requests</em> but not ask. Give the token <em>Issues: Read and write</em> on GitHub (it can be added
+        to the same token later, without generating again).</p>
       <div id="vaResult" class="va-result" hidden>
         <label for="vaOutput">New content of <code>view-access.js</code></label>
         <textarea id="vaOutput" readonly spellcheck="false"></textarea>
@@ -252,6 +257,8 @@
             (<em>Developer settings → Personal access tokens</em>). Nobody can view the data with the password any more,
             even people who were already signed in. To switch it on again, create a new token and generate again.</li>
           <li><strong>When the token expires</strong>, viewers see a message and you need to create a new token and generate again.</li>
+          <li><strong>Questions from viewers:</strong> they need <em>Issues: Read and write</em> on the read-only token. If it is missing,
+            edit the token in the owner's GitHub settings and add it: <code>view-access.js</code> does not change.</li>
         </ul>
       </details>
       <div class="dialog-actions">

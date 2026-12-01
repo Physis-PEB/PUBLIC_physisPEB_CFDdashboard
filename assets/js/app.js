@@ -9,12 +9,20 @@
    View-only mode (colleagues of other departments): view-access.js holds a READ-ONLY fine-grained token of the
    data repository, encrypted with a password (AES-GCM, key from PBKDF2-SHA256). Entering the password decrypts it
    and opens the dashboard without any editing controls. Changes are impossible because GitHub itself refuses
-   writes with that token; the page also refuses to send any request other than reads in this mode. Team members
-   generate view-access.js from the "View-only access" dialog (footer), which refuses tokens that can write.
+   writes with that token; the page also refuses to send any request other than reads in this mode, except posting
+   a question or a reply in "Questions and requests". Team members generate view-access.js from the "View-only
+   access" dialog (footer), which refuses tokens that can change the data.
+
+   Questions and requests (last row of the noticeboard): anyone who can open the dashboard, view-only visitors
+   included, can ask a question, request data or a simulation, and reply. They are GitHub issues (and their comments)
+   of the data repository, so they need the "Issues: Read and write" permission on the token (also on the view-only
+   one: it lets viewers post questions, not change the data). Each one starts with a hidden marker
+   <!-- cfd-question {...} --> holding who asked it (always required), its type and project; issues without it are
+   not shown. Team members in edit mode mark them as done (issue closed) or remove them (closed as "not planned").
 
    Views (the part of the address after #):
      #/                         home: status overview, "needs attention", active work, one card per project,
-                                noticeboard (CFDHub cluster / meetings / news)
+                                noticeboard (CFDHub cluster / meetings / news, questions and requests)
      #/project/<id>             one project: progress, activity timeline, work items, recent updates
      #/project/<id>/<itemId>    same, opened on one work item
 
@@ -81,7 +89,8 @@
     site: null,               // { data, sha } of data/site.json
     board: null,              // { data, sha } of data/board.json ({ notes: [] } while the file does not exist)
     notes: [], notesById: new Map(),
-    boardPast: new Set(),     // noticeboard sections whose past notes are shown
+    questions: { ok: false, items: [], problem: '' }, // questions and requests; problem = why they cannot be shown
+    boardPast: new Set(),     // noticeboard sections whose past notes (or done questions) are shown
     lastChange: null,         // Date of the latest commit that changed data/ (header "Last update")
     files: new Map(),         // project id -> { data, sha }
     loadProblems: [], problems: [],
@@ -207,6 +216,17 @@
     { id: 'news', name: 'News', noun: 'news item', empty: 'Important news about our work.',
       icon: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10v4a1 1 0 0 0 1 1h3l6 4V5L7 9H4a1 1 0 0 0-1 1Z"/><path d="M17 9a4 4 0 0 1 0 6M19.5 6.5a8 8 0 0 1 0 11"/></svg>' }
   ];
+  // Questions and requests (GitHub issues of the data repository). Keep the ids: they are stored in the issues.
+  const QUESTION_TYPES = [
+    { id: 'question', name: 'Question', color: 'var(--blue)' },
+    { id: 'results', name: 'Simulation results', color: 'var(--violet)' },
+    { id: 'data', name: 'Data request', color: 'var(--amber)' },
+    { id: 'simulation', name: 'Simulation request', color: 'var(--pink)' },
+    { id: 'other', name: 'Other', color: 'var(--todo)' }
+  ];
+  const Q_MARK = 'cfd-question';   // hidden marker at the start of a question (issue body)
+  const R_MARK = 'cfd-reply';      // and of a reply (issue comment) sent from the dashboard
+  const ICON_QUESTION = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1.1-4.6A8 8 0 1 1 21 12Z"/><path d="M9.8 9.6a2.3 2.3 0 1 1 3.2 2.1c-.6.3-1 .8-1 1.5v.3M12 16h.01"/></svg>';
 
   /* ---------- errors ---------- */
   class ApiError extends Error { constructor(status, message) { super(message); this.status = status; } }
@@ -233,9 +253,14 @@
   const repoUrl = () => '/repos/' + encodePath(CONFIG.dataRepository);
 
   function api(method, path, body) {
-    // view-only mode never writes (GitHub would refuse it anyway: the view-only token is read-only)
-    if (state.viewer && method !== 'GET') return Promise.reject(new UserError('View-only mode: changes cannot be saved.'));
+    // view-only mode never changes the data (GitHub would refuse it anyway: the view-only token cannot write contents);
+    // the only thing it can send is a new question or a reply
+    if (state.viewer && method !== 'GET' && !viewerMayPost(method, path)) return Promise.reject(new UserError('View-only mode: changes cannot be saved.'));
     return apiWith(state.token, method, path, body);
+  }
+  function viewerMayPost(method, path) {
+    const base = repoUrl();
+    return method === 'POST' && path.startsWith(base + '/') && /^\/issues(?:\/\d+\/comments)?$/.test(path.slice(base.length));
   }
   async function apiWith(token, method, path, body) {
     const headers = { Accept: 'application/vnd.github+json', Authorization: 'Bearer ' + token };
@@ -361,6 +386,7 @@
   }
 
   async function loadAll() {
+    const questionsRead = loadQuestions(); // never fails: a problem is shown inside the questions box
     const boardRead = readJson(BOARD_PATH).then((value) => ({ value }), (error) => ({ error }));
     const lastChangeRead = api('GET', `${repoUrl()}/commits?sha=${encodeURIComponent(CONFIG.branch)}&path=data&per_page=1`)
       .then((commits) => {
@@ -391,6 +417,7 @@
     }
     state.board = board.value || { data: { notes: [] }, sha: '' }; // no file yet: an empty noticeboard
     state.lastChange = await lastChangeRead;
+    state.questions = await questionsRead;
     state.files = files;
     state.loadProblems = loadProblems;
     rebuild();
@@ -437,6 +464,118 @@
       state.notes.push(note);
       state.notesById.set(id, note);
     });
+  }
+
+  /* ---------- questions and requests (GitHub issues) ---------- */
+  // "2026-12-01T09:30:00Z" -> "2026-12-01" in the visitor's time zone
+  function localDay(timestamp) {
+    const d = new Date(timestamp);
+    if (!timestamp || Number.isNaN(d.getTime())) return '';
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+  // Hidden marker with the details of a question or reply. < and > are escaped so the text can never end the comment.
+  const metaComment = (mark, meta) => `<!-- ${mark} ${JSON.stringify(meta).replace(/</g, '\\u003c').replace(/>/g, '\\u003e')} -->`;
+  function readMeta(body, mark) {
+    const m = new RegExp(`<!--\\s*${mark}\\s+([\\s\\S]*?)\\s*-->`).exec(String(body || ''));
+    if (!m) return null;
+    try { const meta = JSON.parse(m[1]); return isObject(meta) ? meta : null; } catch (err) { return null; }
+  }
+  // a name or title on one line of GitHub Markdown (the dashboard itself reads them from the marker)
+  const mdLine = (value) => String(value).replace(/\s+/g, ' ').replace(/[\\`*_[\]<>#|~]/g, '\\$&');
+  // The text written by the person: the body without the marker and the "From:" line shown on GitHub.
+  const bodyText = (body) => String(body || '').replace(/\r\n?/g, '\n')
+    .replace(/^\s*<!--\s*cfd-(?:question|reply)\s[\s\S]*?-->[ \t]*\n?/, '')
+    .replace(/^> \*\*From:\*\*[^\n]*(?:\n|$)/, '').trim();
+  function questionBody(f, type, project) {
+    const meta = { by: f.by, type: type.id, project: project ? project.id : '', projectName: project ? project.name : '' };
+    const line = [`**From:** ${mdLine(f.by)}`, `**Type:** ${type.name}`, project ? `**Project:** ${mdLine(project.name)}` : '', '_sent from the CFD dashboard_'];
+    return `${metaComment(Q_MARK, meta)}\n> ${line.filter(Boolean).join(' · ')}\n\n${f.text || ''}`.trim() + '\n';
+  }
+  function replyBody(f, team) {
+    return `${metaComment(R_MARK, { by: f.by, team })}\n> **From:** ${mdLine(f.by)}${team ? ' (CFD team)' : ''} · _sent from the CFD dashboard_\n\n${f.text}\n`;
+  }
+
+  function normalizeQuestion(issue) {
+    if (!isObject(issue) || issue.pull_request || !Number.isInteger(issue.number)) return null;
+    const meta = readMeta(issue.body, Q_MARK);
+    if (!meta) return null; // an issue opened on GitHub, not a question from the dashboard
+    if (issue.state === 'closed' && issue.state_reason === 'not_planned') return null; // removed
+    return {
+      number: issue.number, title: text(issue.title) || '(no subject)', text: bodyText(issue.body), by: text(meta.by) || 'Unknown',
+      type: QUESTION_TYPES.find((t) => t.id === meta.type) || QUESTION_TYPES[QUESTION_TYPES.length - 1],
+      projectId: text(meta.project), projectName: text(meta.projectName),
+      createdAt: text(issue.created_at), created: localDay(issue.created_at),
+      closed: issue.state === 'closed', closedAt: text(issue.closed_at), closedDay: localDay(issue.closed_at),
+      url: /^https:\/\/github\.com\//.test(text(issue.html_url)) ? text(issue.html_url) : '',
+      commentCount: Number(issue.comments) || 0, replies: []
+    };
+  }
+  // A reply sent from the dashboard carries its author; a comment written on GitHub is a team member's.
+  function normalizeReply(comment) {
+    const meta = readMeta(comment.body, R_MARK);
+    const login = text(comment.user && comment.user.login);
+    return {
+      id: comment.id, createdAt: text(comment.created_at), created: localDay(comment.created_at), text: bodyText(comment.body),
+      by: meta ? text(meta.by) || 'Unknown' : (state.viewer ? 'CFD team' : login || 'CFD team'), // viewers never see GitHub accounts
+      team: meta ? meta.team === true : true
+    };
+  }
+  // GET a list, page after page (at most maxPages)
+  async function readPages(path, perPage, maxPages) {
+    const all = [];
+    for (let page = 1; page <= maxPages; page += 1) {
+      const batch = await api('GET', `${path}${path.includes('?') ? '&' : '?'}per_page=${perPage}&page=${page}`);
+      if (!Array.isArray(batch)) break;
+      all.push(...batch);
+      if (batch.length < perPage) break;
+    }
+    return all;
+  }
+  // Why the questions cannot be read (writing = false) or sent (writing = true).
+  function questionProblem(err, writing) {
+    if (!(err instanceof ApiError) || ![401, 403, 404, 410].includes(err.status) || /rate limit/i.test(err.message)) return errorText(err);
+    if (err.status === 410) return 'Questions and requests are switched off: Issues are disabled in the data repository (on GitHub: Settings → General → Features → Issues).';
+    if (err.status === 401) return errorText(err);
+    if (state.viewer) {
+      return writing
+        ? 'View-only access cannot send questions yet. Please ask the CFD team to give the view-only token the "Issues: Read and write" permission.'
+        : 'Questions and requests are not switched on for view-only access yet. Please ask the CFD team.';
+    }
+    return `Your GitHub token cannot ${writing ? 'send' : 'read'} questions: it needs the "Issues: Read and write" permission on ${CONFIG.dataRepository}. `
+      + 'Add it on GitHub (Settings → Developer settings → Personal access tokens → your token → Edit), then reload the page.';
+  }
+  // runs a change to a question, with a clear message when the token is not allowed to make it
+  async function questionCall(work) {
+    try { return await work(); }
+    catch (err) {
+      if (err instanceof ApiError && [401, 403, 404, 410].includes(err.status) && !/rate limit/i.test(err.message)) throw new UserError(questionProblem(err, true));
+      throw err;
+    }
+  }
+  async function loadQuestions() {
+    try {
+      const base = `${repoUrl()}/issues`;
+      const [open, closed] = await Promise.all([
+        readPages(`${base}?state=open&sort=created&direction=desc`, 100, 3),
+        readPages(`${base}?state=closed&sort=updated&direction=desc`, 50, 1) // the most recently done ones
+      ]);
+      const items = open.concat(closed).map(normalizeQuestion).filter(Boolean);
+      const discussed = items.filter((q) => q.commentCount > 0);
+      if (discussed.length) {
+        // all replies in one go: the comments of the whole repository since the oldest question that has some
+        const since = discussed.reduce((min, q) => (q.createdAt < min ? q.createdAt : min), discussed[0].createdAt);
+        const comments = await readPages(`${repoUrl()}/issues/comments?sort=created&direction=asc&since=${encodeURIComponent(since)}`, 100, 5);
+        const byNumber = new Map(items.map((q) => [q.number, q]));
+        comments.forEach((c) => {
+          const m = isObject(c) && /\/issues\/(\d+)$/.exec(text(c.issue_url));
+          const q = m && byNumber.get(Number(m[1]));
+          if (q) q.replies.push(normalizeReply(c));
+        });
+      }
+      return { ok: true, items, problem: '' };
+    } catch (err) {
+      return { ok: false, items: [], problem: questionProblem(err, false) };
+    }
   }
 
   function normalizeProject(fileId, raw, order) {
@@ -821,7 +960,17 @@
     deleteNote: (note) => saveBoard((d) => {
       d.notes.splice(findNoteIndex(d, note), 1);
       return d;
-    }, `Noticeboard: delete "${note.title}" (dashboard)`)
+    }, `Noticeboard: delete "${note.title}" (dashboard)`),
+    // questions and requests: anyone who can open the dashboard (view-only visitors too) asks and replies
+    addQuestion(f) {
+      const type = QUESTION_TYPES.find((t) => t.id === f.type) || QUESTION_TYPES[0];
+      const project = state.projectsById.get(f.project) || null;
+      return questionCall(() => api('POST', `${repoUrl()}/issues`, { title: f.title, body: questionBody(f, type, project) }));
+    },
+    addReply: (q, f) => questionCall(() => api('POST', `${repoUrl()}/issues/${q.number}/comments`, { body: replyBody(f, canUseEditMode()) })),
+    // team members in edit mode: done = closed as completed, removed = closed as not planned (no longer shown)
+    setQuestionState: (q, how) => questionCall(() => api('PATCH', `${repoUrl()}/issues/${q.number}`,
+      how === 'reopen' ? { state: 'open' } : { state: 'closed', state_reason: how === 'remove' ? 'not_planned' : 'completed' }))
   };
 
   async function runSave(button, work, success) {
@@ -947,7 +1096,7 @@
     state.editMode = on;
     try { localStorage.setItem(EDIT_KEY, on ? '1' : '0'); } catch (err) { /* storage unavailable */ }
     render();
-    if (on) toast('Edit mode: you can now log updates, post notes, and add, rename and delete projects, subprojects, work items, updates and notes.', 'ok');
+    if (on) toast('Edit mode: you can now log updates, post notes, mark questions as done, and add, rename and delete projects, subprojects, work items, updates and notes.', 'ok');
   }
 
   // Pink-to-green gradient bar with quarter marks: the home page and the overall bar at the top of a project.
@@ -1106,12 +1255,14 @@
     return b.index - a.index;
   }
   function renderBoard() {
-    const team = canUseEditMode();
-    // view-only visitors do not see an empty noticeboard
-    $('boardSection').hidden = !team && !state.notes.length;
-    if ($('boardSection').hidden) { $('board').innerHTML = ''; return; }
+    // view-only visitors do not see empty note columns, but always see the questions box (the last row)
+    const showNotes = canUseEditMode() || state.notes.length > 0;
+    $('boardSection').hidden = false;
+    $('board').innerHTML = (showNotes ? noteColumns() : '') + questionsBox();
+  }
+  function noteColumns() {
     const today = todayIso();
-    $('board').innerHTML = BOARD_SECTIONS.map((sec) => {
+    return BOARD_SECTIONS.map((sec) => {
       const notes = state.notes.filter((n) => n.section === sec.id);
       const past = notes.filter((n) => n.date && n.date < today).sort((a, b) => (a.date + a.time > b.date + b.time ? -1 : 1));
       const current = notes.filter((n) => !(n.date && n.date < today)).sort(noteOrder);
@@ -1125,6 +1276,60 @@
       </section>`;
     }).join('');
   }
+
+  // "Questions and requests": the whole last row of the noticeboard. Open ones newest first; done ones folded.
+  function questionsBox() {
+    const Q = state.questions;
+    const open = Q.items.filter((q) => !q.closed).sort((a, b) => b.number - a.number);
+    const done = Q.items.filter((q) => q.closed).sort((a, b) => (a.closedAt > b.closedAt ? -1 : a.closedAt < b.closedAt ? 1 : b.number - a.number));
+    const showDone = state.boardPast.has('questions');
+    const ask = Q.ok ? `<button type="button" class="small board-add" data-ask title="Ask the CFD team a question, or request data or a simulation">${ICON_PLUS}Ask a question</button>` : '';
+    let body;
+    if (!Q.ok) body = `<p class="empty-note board-empty">${esc(Q.problem || 'Questions and requests could not be loaded.')}</p>`;
+    else if (open.length) body = `<div class="q-grid">${open.map(questionCard).join('')}</div>`;
+    else body = `<p class="empty-note board-empty">${done.length ? 'No open questions.' : 'No questions yet.'} Use “Ask a question” to ask about the results of a simulation, request data or a new simulation, or ask anything about our CFD work.</p>`;
+    return `<section class="board-col board-wide" aria-labelledby="board-questions">
+      <div class="board-head">${ICON_QUESTION}<h3 id="board-questions">Questions and requests</h3>${open.length ? `<span class="count" title="Open questions and requests">${open.length}</span>` : ''}${ask}</div>
+      ${Q.ok ? '<p class="board-intro">Questions about results, requests for data or for a simulation: anyone who can open the dashboard can ask and reply, always with their name. The CFD team answers here.</p>' : ''}
+      ${body}
+      ${done.length ? `<button type="button" class="toggle board-past" data-board-past="questions" aria-expanded="${showDone}">${esc(`${done.length} done`)}</button>
+        <div class="board-past-list q-grid"${showDone ? '' : ' hidden'}>${done.map(questionCard).join('')}</div>` : ''}
+    </section>`;
+  }
+  // long texts are folded after 8 lines ("more" opens them)
+  function foldedText(value, extraClass) {
+    const long = value.length > 420 || value.split('\n').length > 8;
+    return `<div class="note-text${extraClass ? ' ' + extraClass : ''}${long ? ' clamp' : ''}">${rich(value)}</div>`
+      + (long ? '<button type="button" class="linklike more-link" data-more aria-expanded="false">more</button>' : '');
+  }
+  function questionCard(q) {
+    const teamReplied = q.replies.some((r) => r.team);
+    const status = q.closed ? badgeOf('Done', 'green', 'Marked as done by the CFD team')
+      : teamReplied ? badgeOf('Replied', 'blue', 'The CFD team has replied') : badgeOf('Open', 'pink', 'Waiting for the CFD team');
+    const p = q.projectId && state.projectsById.get(q.projectId);
+    const about = p ? `about <a href="${projectHref(p.id)}">${esc(p.name)}</a>` : (q.projectName ? `about ${esc(q.projectName)}` : '');
+    const meta = [`From <strong>${esc(q.by)}</strong>`, q.created ? `<time datetime="${esc(q.created)}">${esc(formatDate(q.created))}</time>` : '', about,
+      q.closed && q.closedDay ? `done ${esc(formatDate(q.closedDay))}` : ''].filter(Boolean).join(' · ');
+    const replies = q.replies.length ? `<ol class="q-replies" aria-label="Replies">${q.replies.map((r) => `<li${r.team ? ' class="team"' : ''}>
+        <div class="q-reply-head"><strong>${esc(r.by)}</strong>${r.team && r.by !== 'CFD team' ? '<span class="q-team">CFD team</span>' : ''}${r.created ? ` · <time datetime="${esc(r.created)}">${esc(formatDate(r.created))}</time>` : ''}</div>
+        ${r.text ? foldedText(r.text, 'q-reply-text') : ''}</li>`).join('')}</ol>` : '';
+    const tools = [
+      `<button type="button" class="secondary small" data-reply="${q.number}">Reply</button>`,
+      editing() ? `<button type="button" class="secondary small" data-q-state="${q.closed ? 'reopen' : 'done'}" data-ref="${q.number}">${q.closed ? 'Reopen' : 'Mark as done'}</button>` : '',
+      editing() ? `<button type="button" class="icon-button delete" data-q-state="remove" data-ref="${q.number}" title="Remove from the dashboard" aria-label="Remove the question ${esc(q.title)}">${ICON_DELETE}</button>` : '',
+      canUseEditMode() && q.url ? `<a class="q-github" href="${esc(q.url)}" target="_blank" rel="noopener">On GitHub ↗</a>` : ''
+    ].join('');
+    return `<article class="q-card${q.closed ? ' done' : ''}">
+      <div class="q-top"><span class="q-type" style="--c:${q.type.color}"><i></i>${esc(q.type.name)}</span>${status}</div>
+      <h4>${esc(q.title)}</h4>
+      <div class="q-meta">${meta}</div>
+      ${q.text ? foldedText(q.text) : ''}
+      ${replies}
+      <div class="q-actions">${tools}</div>
+    </article>`;
+  }
+  const badgeOf = (label, cls, title) => `<span class="badge ${cls}" title="${esc(title)}">${esc(label)}</span>`;
+  const findQuestion = (ref) => state.questions.items.find((q) => String(q.number) === String(ref));
   function noteCard(n) {
     const today = todayIso();
     let when = '';
@@ -1385,6 +1590,35 @@
       + '<p class="field-hint full">Notes with a date in the past move to “past” automatically. Everyone who can open the dashboard sees the noticeboard, view-only visitors included: never write passwords here.</p>';
   }
 
+  function savedBy() {
+    try { return localStorage.getItem(BY_KEY) || ''; } catch (err) { return ''; }
+  }
+  // the asker's / replier's name: always required
+  function byField(full) {
+    const id = `q-by-${(fieldSeq += 1)}`;
+    return `<div${full ? ' class="full"' : ''}><label for="${id}">Your name *</label><input id="${id}" name="by" maxlength="120" required value="${esc(savedBy())}" placeholder="First name and surname" autocomplete="name"></div>`;
+  }
+  function questionFields() {
+    const id = (k) => `q-${k}-${(fieldSeq += 1)}`;
+    const ids = { title: id('title'), text: id('text'), project: id('project') };
+    const chips = QUESTION_TYPES.map((t, i) => `<label class="chip" style="--c:${t.color}"><input type="radio" name="type" value="${t.id}"${i === 0 ? ' checked required' : ''}><span><i></i>${esc(t.name)}</span></label>`).join('');
+    const projects = state.projects.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+    return `<fieldset class="full status-field"><legend>Type *</legend><div class="status-chips">${chips}</div></fieldset>`
+      + `<div class="full"><label for="${ids.title}">Subject *</label><input id="${ids.title}" name="title" maxlength="160" required placeholder="e.g. Pressure distribution of hull B at 25 kn · Run propeller P2 at J = 0.9"></div>`
+      + `<div class="full"><label for="${ids.text}">Details</label><textarea id="${ids.text}" name="text" maxlength="4000" placeholder="What you would like to know or receive: which case or results, conditions, format, by when…"></textarea>
+        <p class="field-hint hint-after">Line breaks and “- ” lists are kept · links become clickable</p></div>`
+      + `<div><label for="${ids.project}">Project <span class="label-note">(optional)</span></label><select id="${ids.project}" name="project"><option value="">Not about one project</option>${projects}</select></div>`
+      + byField(false)
+      + '<p class="field-hint full">Your name is required, so the CFD team knows who is asking and whom to answer. Everyone who can open the dashboard can read questions and replies, view-only visitors included: never write passwords here.</p>';
+  }
+  function replyFields() {
+    const id = `q-reply-${(fieldSeq += 1)}`;
+    return `<div class="full"><label for="${id}">Reply *</label><textarea id="${id}" name="text" maxlength="4000" required placeholder="Your answer, or more details about the question"></textarea>
+        <p class="field-hint hint-after">Line breaks and “- ” lists are kept · \`back-ticks\` mark a path or command · links become clickable</p></div>`
+      + byField(false)
+      + '<p class="field-hint full">Your name is required. Everyone who can open the dashboard can read the replies, view-only visitors included.</p>';
+  }
+
   function formValues(form) {
     const values = {};
     new FormData(form).forEach((v, k) => { values[k] = String(v).trim(); });
@@ -1415,27 +1649,51 @@
   // One dialog to create or edit a project, a subproject or a work item.
   let entity = null; // { kind, mode, target, parent }
   const KIND_NAME = { project: 'project', subproject: 'subproject', workItem: 'work item', note: 'note' };
+  // kind 'question' (ask) and 'reply' (target = the question) are open to everyone, view-only visitors included
   function openEntityDialog(kind, mode, target, parent) {
     entity = { kind, mode, target, parent };
-    $('editTitle').textContent = `${mode === 'create' ? 'New' : 'Edit'} ${KIND_NAME[kind]}`;
-    const context = kind === 'note' ? 'Noticeboard'
+    $('editTitle').textContent = kind === 'question' ? 'Ask a question or make a request' : kind === 'reply' ? 'Reply'
+      : `${mode === 'create' ? 'New' : 'Edit'} ${KIND_NAME[kind]}`;
+    const context = kind === 'question' ? 'Questions and requests · the CFD team answers on the dashboard'
+      : kind === 'reply' ? `${target.type.name}: ${target.title} (from ${target.by})`
+      : kind === 'note' ? 'Noticeboard'
       : kind === 'subproject' && parent ? `in ${parent.name}`
       : kind === 'workItem' && parent ? `in ${parent.project.name} › ${parent.name}`
         : kind === 'workItem' && target ? `in ${target.project.name} › ${target.sub.name}`
           : kind === 'subproject' && target ? `in ${target.project.name}` : '';
     $('editContext').textContent = context;
-    $('editFields').innerHTML = kind === 'note' ? noteFields(target, parent)
+    $('editFields').innerHTML = kind === 'question' ? questionFields() : kind === 'reply' ? replyFields()
+      : kind === 'note' ? noteFields(target, parent)
       : kind === 'project' ? projectFields(target || {}) : kind === 'subproject' ? subFields(target || {}) : itemFields(target || {});
-    $('editSubmit').textContent = mode === 'create' ? (kind === 'note' ? 'Post note' : `Create ${KIND_NAME[kind]}`) : 'Save changes';
+    $('editSubmit').textContent = kind === 'question' ? 'Send' : kind === 'reply' ? 'Send reply'
+      : mode === 'create' ? (kind === 'note' ? 'Post note' : `Create ${KIND_NAME[kind]}`) : 'Save changes';
     $('editDialog').showModal();
-    const first = $('editFields').querySelector('input:not([type="radio"])');
+    const first = $('editFields').querySelector('input:not([type="radio"]), textarea');
     if (first) first.focus();
+  }
+  async function onQuestionSubmit(form, kind, question) {
+    if (kind === 'question' && !requireText(form, 'title', 'Please write the subject.')) return;
+    if (kind === 'reply' && !requireText(form, 'text', 'Please write your reply.')) return;
+    if (!requireText(form, 'by', 'Please write your name, so the CFD team knows who is writing.')) return;
+    const f = formValues(form);
+    try { localStorage.setItem(BY_KEY, f.by); } catch (err) { /* storage unavailable */ }
+    const work = kind === 'question' ? () => act.addQuestion(f) : () => act.addReply(question, f);
+    const message = kind === 'question' ? 'Sent. The CFD team will find it in “Questions and requests”.' : 'Reply sent.';
+    if (await runSave($('editSubmit'), work, message)) $('editDialog').close();
+  }
+  async function onQuestionState(button) {
+    const q = findQuestion(button.dataset.ref);
+    const how = button.dataset.qState;
+    if (!q) return;
+    if (how === 'remove' && !window.confirm(`Remove "${q.title}" (from ${q.by}) from the dashboard?\n\n(It is closed as “not planned” in the issues of the data repository on GitHub, where it can still be read and reopened.)`)) return;
+    await runSave(button, () => act.setQuestionState(q, how), how === 'done' ? 'Marked as done.' : how === 'reopen' ? 'Reopened.' : 'Removed from the dashboard.');
   }
   async function onEntitySubmit(event) {
     event.preventDefault();
     const form = event.currentTarget;
     if (!entity || !form.reportValidity()) return;
     const { kind, mode, target, parent } = entity;
+    if (kind === 'question' || kind === 'reply') { await onQuestionSubmit(form, kind, target); return; }
     const titled = kind === 'workItem' || kind === 'note';
     if (!requireText(form, titled ? 'title' : 'name', 'Please fill in this field.')) return;
     const f = formValues(form);
@@ -1576,6 +1834,7 @@
   }
   function clearData() {
     state.site = null; state.board = null; state.files = new Map(); state.loadProblems = []; state.boardPast = new Set(); state.lastChange = null;
+    state.questions = { ok: false, items: [], problem: '' };
     rebuild();
     state.problems = [];
     state.expanded = new Set();
@@ -1658,6 +1917,7 @@
     const form = $('viewAccessForm');
     form.reset();
     $('vaError').textContent = '';
+    $('vaWarn').hidden = true;
     $('vaResult').hidden = true;
     $('vaOutput').value = '';
     $('vaSubmit').hidden = false;
@@ -1677,7 +1937,7 @@
   }
   // The token must read the data and must NOT be able to write: otherwise anyone with the password could change it.
   async function checkViewToken(token) {
-    if (/^gh[po]_/.test(token)) throw new UserError('This is a classic token: classic tokens can always change private repositories. Create a fine-grained token (it starts with github_pat_) whose only permission is Contents: Read-only.');
+    if (/^gh[po]_/.test(token)) throw new UserError('This is a classic token: classic tokens can always change private repositories. Create a fine-grained token (it starts with github_pat_) with Contents: Read-only and Issues: Read and write, nothing else.');
     try {
       await apiWith(token, 'GET', repoUrl());
       await apiWith(token, 'GET', `${repoUrl()}/contents/${encodePath(SITE_PATH)}?ref=${encodeURIComponent(CONFIG.branch)}`);
@@ -1692,10 +1952,24 @@
       await apiWith(token, 'POST', `${repoUrl()}/git/refs`, { ref: `refs/heads/view-access-check-${Date.now()}`, sha: '0'.repeat(40) });
     } catch (err) {
       if (err instanceof ApiError && (err.status === 403 || err.status === 404)) return;
-      if (err instanceof ApiError && err.status === 422) throw new UserError('This token can CHANGE the data, so it cannot be used for view-only access. Create a new fine-grained token whose only permission is Contents: Read-only.');
+      if (err instanceof ApiError && err.status === 422) throw new UserError('This token can CHANGE the data, so it cannot be used for view-only access. Create a new fine-grained token with Contents: Read-only and Issues: Read and write, nothing else.');
       throw err;
     }
-    throw new UserError('This token can CHANGE the data, so it cannot be used for view-only access. Create a new fine-grained token whose only permission is Contents: Read-only.');
+    throw new UserError('This token can CHANGE the data, so it cannot be used for view-only access. Create a new fine-grained token with Contents: Read-only and Issues: Read and write, nothing else.');
+  }
+  // Can view-only visitors post in "Questions and requests"? Test that cannot create anything: a question without a
+  // title. A token allowed to open issues gets 422 (title missing); one without the Issues permission gets 403/404.
+  // Returns true / false, or null when it cannot be told.
+  async function viewTokenCanAsk(token) {
+    try {
+      await apiWith(token, 'POST', `${repoUrl()}/issues`, {});
+      return true;
+    } catch (err) {
+      if (!(err instanceof ApiError)) return null;
+      if (err.status === 422) return true;
+      if ([403, 404, 410].includes(err.status)) return false;
+      return null;
+    }
   }
   async function onViewAccessSubmit(event) {
     event.preventDefault();
@@ -1711,16 +1985,18 @@
     button.textContent = 'Checking the token…';
     try {
       await checkViewToken(token);
+      const canAsk = await viewTokenCanAsk(token);
       button.textContent = 'Encrypting…';
       const sealed = await sealViewToken(token, pass);
       $('vaOutput').value = [
         `// View-only access for colleagues of other departments: ON (generated on ${todayIso()}). Do not edit by hand.`,
-        '// It contains a READ-ONLY GitHub token of the data repository, encrypted with the viewers\' password.',
+        '// It contains a GitHub token that can READ the data repository (and post questions in its issues), encrypted with the viewers\' password.',
         '// To change the password, generate it again from the dashboard (footer → "View-only access").',
         '// To switch it off: delete the token in GitHub settings, and put back: window.CFD_VIEW_ACCESS = null;',
         `window.CFD_VIEW_ACCESS = ${JSON.stringify(sealed, null, 2)};`,
         ''
       ].join('\n');
+      $('vaWarn').hidden = canAsk !== false; // works, but viewers will not be able to ask questions
       $('vaResult').hidden = false;
       $('vaSubmit').hidden = true;
       $('vaToken').value = ''; $('vaPass').value = ''; $('vaPass2').value = '';
@@ -1772,8 +2048,14 @@
     }
     if (t.closest('#signOut')) { signOut(); return; }
     if (t.closest('#viewAccessOpen')) { openViewAccessDialog(); return; }
+    // asking and replying: everyone, view-only visitors included, without edit mode
+    if (t.closest('[data-ask]')) { if (!state.busy && state.questions.ok) openEntityDialog('question', 'create'); return; }
+    const reply = t.closest('[data-reply]');
+    if (reply) { const q = findQuestion(reply.dataset.reply); if (q && !state.busy) openEntityDialog('reply', 'create', q); return; }
     // every button that changes something works only in edit mode (and not while a save is running)
-    if ((state.busy || !editing()) && t.closest('[data-create],[data-log],[data-log-project],[data-edit],[data-delete]')) return;
+    if ((state.busy || !editing()) && t.closest('[data-create],[data-log],[data-log-project],[data-edit],[data-delete],[data-q-state]')) return;
+    const questionState = t.closest('[data-q-state]');
+    if (questionState) { onQuestionState(questionState); return; }
     const create = t.closest('[data-create]');
     if (create) {
       const kind = create.dataset.create;

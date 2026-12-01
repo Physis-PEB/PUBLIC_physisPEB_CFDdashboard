@@ -38,17 +38,29 @@ cancel a token at any time in your GitHub settings (**Settings → Developer set
 
 Every change made on the page is saved as a commit in the private data repository, under your GitHub name.
 
+When you create the token, give it **Contents: Read and write** and **Issues: Read and write** (the second one is
+for *Questions and requests*). A token made before can get the Issues permission later: edit it in your GitHub settings.
+
+## Questions and requests
+
+The last row of the noticeboard on the home page. Anyone who can open the dashboard, view-only visitors included, can
+ask a question about the results of a simulation, request data or a simulation, and reply. Their name is required.
+Each question is a GitHub **issue** of the private data repository (each reply a comment on it), so nothing is added to
+the data files. Team members in edit mode mark a question as done (the issue is closed) or remove it (closed as "not
+planned"). Issues opened directly on GitHub are not shown: only those sent from the dashboard.
+
 ## View-only access for other departments
 
 Colleagues who should see the dashboard but not change it sign in with a **password** instead of a token
 (*View only* on the sign-in page). How it works: `view-access.js` holds a **read-only** fine-grained token of the
 data repository, encrypted with that password (AES-256-GCM, key from PBKDF2-SHA256, 600 000 rounds). The password
 decrypts the token in the viewer's browser; the page then shows no editing controls, and GitHub itself refuses any
-change made with that token.
+change to the data made with that token. The token also has **Issues: Read and write**, so that viewers can post in
+*Questions and requests*: with it they can open and comment issues of the data repository, but not change its files.
 
 **Switch it on / change the password:** sign in with your token, click **View-only access** at the bottom of the page
 and follow the three steps (the owner of the data repository creates a fine-grained token with only
-*Contents: Read-only*; the page refuses tokens that can write). Paste the generated text into `view-access.js` here
+*Contents: Read-only* and *Issues: Read and write*; the page refuses tokens that can change the data). Paste the generated text into `view-access.js` here
 and commit. Viewers already signed in are asked for the new password.
 
 **Switch it off at once:** delete the read-only token in the owner's GitHub settings, then put

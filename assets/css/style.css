@@ -554,6 +554,34 @@ fieldset.status-field legend { padding: 0; margin: 0 0 6px; color: #dedfe5; font
 .board-past-list { margin-top: 8px; }
 .label-note { color: var(--faint); font-weight: 400; }
 .pin-field { display: flex; align-items: flex-end; padding-bottom: 10px; }
+
+/* Questions and requests: the whole last row of the noticeboard, one card per question */
+.board-wide { grid-column: 1 / -1; }
+.board-wide .board-head { flex-wrap: wrap; }
+.board-wide .board-add { white-space: nowrap; }
+.board-intro { margin: -6px 2px 12px; color: var(--muted); font-size: 13px; max-width: 90ch; }
+.q-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(330px, 100%), 1fr)); gap: 10px; align-items: start; }
+.q-card { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 12px 14px; background: var(--panel-3); border: 1px solid var(--line-2); border-radius: 12px; }
+.q-card.done { opacity: .75; }
+.q-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.q-top .badge { padding: 2px 9px; font-size: 11.5px; }
+.q-type { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; }
+.q-type i { width: 8px; height: 8px; border-radius: 50%; background: var(--c); flex: 0 0 auto; }
+.q-card h4 { margin: 0; font-size: 15px; line-height: 1.35; overflow-wrap: anywhere; }
+.q-meta { color: var(--faint); font-size: 12px; }
+.q-meta strong { color: #dcdde3; }
+.q-card .note-text { margin-top: 0; }
+.q-card .more-link { align-self: flex-start; font-size: 13px; }
+.q-replies { display: grid; gap: 9px; margin: 4px 0 0; padding: 2px 0 2px 11px; list-style: none; border-left: 2px solid var(--line-2); }
+.q-replies li.team { margin-left: -13px; padding-left: 11px; border-left: 2px solid var(--pink); }
+.q-reply-head { color: var(--faint); font-size: 12px; }
+.q-reply-head strong { color: #dcdde3; }
+.q-team { margin-left: 6px; padding: 1px 6px; border-radius: 5px; background: #4a1836; color: #ffc0e4; font-size: 10px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; }
+.q-reply-text { margin-top: 2px; font-size: 13px; }
+.q-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; }
+.q-actions .icon-button { width: 30px; height: 30px; }
+.q-github { margin-left: auto; font-size: 12px; }
+.va-warn { margin: 0 0 10px; padding: 9px 12px; border: 1px solid #6d5631; border-radius: 8px; background: #33291a; color: #f6e2b8; font-size: 13px; }
 @media (max-width: 900px) {
   .board { grid-template-columns: minmax(0, 1fr); }
 }
