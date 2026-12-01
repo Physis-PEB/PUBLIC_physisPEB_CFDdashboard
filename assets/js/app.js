@@ -1290,7 +1290,7 @@
     else body = `<p class="empty-note board-empty">${done.length ? 'No open questions.' : 'No questions yet.'} Use “Ask a question” to ask about the results of a simulation, request data or a new simulation, or ask anything about our CFD work.</p>`;
     return `<section class="board-col board-wide" aria-labelledby="board-questions">
       <div class="board-head">${ICON_QUESTION}<h3 id="board-questions">Questions and requests</h3>${open.length ? `<span class="count" title="Open questions and requests">${open.length}</span>` : ''}${ask}</div>
-      ${Q.ok ? '<p class="board-intro">Questions about results, requests for data or for a simulation: anyone who can open the dashboard can ask and reply, always with their name. The CFD team answers here.</p>' : ''}
+      ${Q.ok ? '<p class="board-intro">Questions about results, requests for data or for a simulation: anyone who can open the dashboard can ask and reply. The CFD team answers here.</p>' : ''}
       ${body}
       ${done.length ? `<button type="button" class="toggle board-past" data-board-past="questions" aria-expanded="${showDone}">${esc(`${done.length} done`)}</button>
         <div class="board-past-list q-grid"${showDone ? '' : ' hidden'}>${done.map(questionCard).join('')}</div>` : ''}
@@ -1594,9 +1594,9 @@
     try { return localStorage.getItem(BY_KEY) || ''; } catch (err) { return ''; }
   }
   // the asker's / replier's name: always required
-  function byField(full) {
+  function byField(placeholder) {
     const id = `q-by-${(fieldSeq += 1)}`;
-    return `<div${full ? ' class="full"' : ''}><label for="${id}">Your name *</label><input id="${id}" name="by" maxlength="120" required value="${esc(savedBy())}" placeholder="First name and surname" autocomplete="name"></div>`;
+    return `<div><label for="${id}">Your name *</label><input id="${id}" name="by" maxlength="120" required value="${esc(savedBy())}" placeholder="${esc(placeholder)}" autocomplete="name"></div>`;
   }
   function questionFields() {
     const id = (k) => `q-${k}-${(fieldSeq += 1)}`;
@@ -1608,14 +1608,14 @@
       + `<div class="full"><label for="${ids.text}">Details</label><textarea id="${ids.text}" name="text" maxlength="4000" placeholder="What you would like to know or receive: which case or results, conditions, format, by when…"></textarea>
         <p class="field-hint hint-after">Line breaks and “- ” lists are kept · links become clickable</p></div>`
       + `<div><label for="${ids.project}">Project <span class="label-note">(optional)</span></label><select id="${ids.project}" name="project"><option value="">Not about one project</option>${projects}</select></div>`
-      + byField(false)
+      + byField('Name and department')
       + '<p class="field-hint full">Your name is required, so the CFD team knows who is asking and whom to answer. Everyone who can open the dashboard can read questions and replies, view-only visitors included: never write passwords here.</p>';
   }
   function replyFields() {
     const id = `q-reply-${(fieldSeq += 1)}`;
     return `<div class="full"><label for="${id}">Reply *</label><textarea id="${id}" name="text" maxlength="4000" required placeholder="Your answer, or more details about the question"></textarea>
         <p class="field-hint hint-after">Line breaks and “- ” lists are kept · \`back-ticks\` mark a path or command · links become clickable</p></div>`
-      + byField(false)
+      + byField('First name and surname')
       + '<p class="field-hint full">Your name is required. Everyone who can open the dashboard can read the replies, view-only visitors included.</p>';
   }
 
