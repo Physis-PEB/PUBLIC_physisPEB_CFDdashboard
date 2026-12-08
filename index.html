@@ -215,9 +215,11 @@
       </div>
       <p class="va-state" id="vaState"></p>
       <ol class="va-steps">
-        <li>The <strong>owner of the data repository</strong> (<code id="vaOwner"></code>) creates a
-          <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">fine-grained token</a>:
-          name <em>CFD dashboard: view only</em>, an expiration (for example one year), <strong>Repository access:</strong>
+        <li>A team member creates a
+          <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">fine-grained token</a>
+          from their own GitHub account:
+          name <em>CFD dashboard: view only</em>, an expiration (for example one year), <strong>Resource owner:</strong>
+          <code id="vaOwner"></code>, <strong>Repository access:</strong>
           <em>Only select repositories</em> → <code id="vaRepo"></code>, <strong>Permissions:</strong> <em>Contents</em> →
           <strong>Read-only</strong> and <em>Issues</em> → <strong>Read and write</strong> (so that viewers can post in
           <em>Questions and requests</em>), nothing else.</li>
