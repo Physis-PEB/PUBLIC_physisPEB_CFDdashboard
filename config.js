@@ -3,7 +3,7 @@
 // repository below, using the GitHub access token of each team member (kept only in their browser).
 window.CFD_CONFIG = {
   // owner/name of the private repository that contains data/site.json and data/projects/*.json
-  dataRepository: 'andreaTetto/PRIVATE_PhysisPEB_cfd',
+  dataRepository: 'Physis-PEB/PRIVATE_physisPEB_CFDdashboard',
   // branch of that repository where the data lives
   branch: 'main'
 };
